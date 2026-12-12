@@ -1,0 +1,37 @@
+SETUP RAPIDE (à faire une seule fois)
+
+1) GROQ (clé IA gratuite)
+- Ouvre: https://console.groq.com/keys
+- Crée une clé
+- Copie la clé (GROQ_API_KEY)
+
+2) NEON (base gratuite)
+- Ouvre: https://console.neon.tech/
+- Crée un projet
+- Copie "Connection string" (DATABASE_URL)
+
+3) RENDER (hébergement gratuit)
+- Ouvre: https://dashboard.render.com/
+- New + > Web Service > connecte ton GitHub repo de ce projet
+- Build command: npm install
+- Start command: npm start
+- Environment Variables:
+  DATABASE_URL = (colle Neon)
+  GROQ_API_KEY = (colle Groq)
+  ADMIN_SECRET = SagesseDieu2026Secret!
+  TICK_SECRET  = SagesseDieu2026Secret!
+  DIRECTOR_NUMBERS = 225XXXXXXXXXX  (ton numéro directeur, sans +)
+  REPLY_DELAY_MS = 60000
+- Clique Deploy
+
+4) CONNECTER WHATSAPP (le seul lien à ouvrir après déploiement)
+- Ouvre: https://TON-SERVICE.onrender.com/qr?secret=SagesseDieu2026Secret!
+- Sur le téléphone du Centre: WhatsApp > Appareils connectés > Connecter un appareil > scanner le QR
+- Quand c'est "open", l'IA est active automatiquement.
+
+5) CRON GRATUIT (obligatoire pour le délai 60s sur Render free)
+- Ouvre: https://cron-job.org
+- Crée un cron chaque 1 minute
+- URL: https://TON-SERVICE.onrender.com/tick?secret=SagesseDieu2026Secret!
+
+C'est tout.
