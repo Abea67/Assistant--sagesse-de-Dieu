@@ -1,12 +1,14 @@
-import baileys from "@whiskeysockets/baileys";
-
-const makeWASocket = typeof baileys === "function" ? baileys : baileys.default;
-const { DisconnectReason, fetchLatestBaileysVersion, makeCacheableSignalKeyStore } = baileys;
+import * as ns from "@whiskeysockets/baileys";
 import Pino from "pino";
 import QRCode from "qrcode";
 import { usePostgresAuthState, clearAuthState } from "./auth-store.js";
 import { handleInboundMessage, handleDirectorOutboundMessage, processDueReplies } from "./logic.js";
 import { normalizeWaId } from "./logic.js";
+
+// Compatible avec les deux formats de Baileys (CommonJS et ESM)
+const baileys = { ...ns.default, ...ns };
+const makeWASocket = typeof ns.default === "function" ? ns.default : ns.default.default;
+const { DisconnectReason, fetchLatestBaileysVersion, makeCacheableSignalKeyStore } = baileys;
 
 const logger = Pino({ level: process.env.LOG_LEVEL || "warn" });
 let sock = null;

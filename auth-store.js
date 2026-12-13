@@ -1,6 +1,8 @@
-import baileys from "@whiskeysockets/baileys";
+import * as ns from "@whiskeysockets/baileys";
 import { query } from "./db.js";
 
+// Compatible avec les deux formats de Baileys (CommonJS et ESM)
+const baileys = { ...ns.default, ...ns };
 const { initAuthCreds, proto } = baileys;
 
 const KEY_PREFIX = "baileys:";
