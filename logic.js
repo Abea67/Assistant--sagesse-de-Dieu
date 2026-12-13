@@ -119,7 +119,12 @@ async function recordMessage(client, { waId, direction, role, content, waMessage
   return true;
 }
 
+let nextDueAt = 0; // 0 = vérifier au démarrage
+let lastScan = 0;
+const SAFETY_SCAN_MS = 60 * 60 * 1000;
+
 async function setPendingReply(client, waId, reason, dueAtIso) {
+  nextDueAt = Math.min(nextDueAt, new Date(dueAtIso).getTime());
   await client.query(
     `INSERT INTO pending_replies (wa_id, due_at, reason)
      VALUES ($1, $2, $3)
@@ -536,9 +541,17 @@ export function startScheduler() {
   const enabled = process.env.DISABLE_SCHEDULER !== "1";
   if (!enabled) return;
   const tick = async () => {
+    const now = Date.now();
+    if (now < nextDueAt && now - lastScan < SAFETY_SCAN_MS) return;
+    if (!isReady()) return;
     try {
+      lastScan = now;
+      nextDueAt = Infinity;
       await processDueReplies({ limit: 20 });
+      const r = await query(`SELECT due_at FROM pending_replies ORDER BY due_at ASC LIMIT 1`);
+      if (r.rows[0]) nextDueAt = Math.min(nextDueAt, new Date(r.rows[0].due_at).getTime());
     } catch (e) {
+      nextDueAt = 0;
       console.error("scheduler tick error", e?.message || e);
     }
   };
