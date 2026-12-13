@@ -1,8 +1,23 @@
 import { query, withClient } from "./db.js";
-import { generateReply } from "./ai.js";
+import { generateReply, decideAutoReply } from "./ai.js";
 
 const REPLY_DELAY_MS = Math.max(5000, Number(process.env.REPLY_DELAY_MS || 60000));
 const INACTIVITY_RESUME_MS = Math.max(60000, Number(process.env.DIRECTOR_INACTIVITY_RESUME_MS || 30 * 60 * 1000));
+const TIMEZONE = process.env.TIMEZONE || process.env.TZ_NAME || "Africa/Abidjan";
+
+function localDateKey(d) {
+  try {
+    return new Intl.DateTimeFormat("en-CA", {
+      timeZone: TIMEZONE, year: "numeric", month: "2-digit", day: "2-digit",
+    }).format(d);
+  } catch {
+    return d.toISOString().slice(0, 10);
+  }
+}
+
+function sameLocalDay(a, b) {
+  return localDateKey(a) === localDateKey(b);
+}
 
 let sendTextImpl = async () => { throw new Error("sendTextImpl non configuré"); };
 
@@ -56,16 +71,6 @@ async function getLastMessage(client, waId) {
     [waId]
   );
   return r.rows[0] || null;
-}
-
-async function countRecentUserMessages(client, waId, windowMs) {
-  const r = await client.query(
-    `SELECT COUNT(*)::int AS c
-     FROM messages
-     WHERE wa_id = $1 AND role = 'user' AND created_at > NOW() - ($2 || ' milliseconds')::interval`,
-    [waId, windowMs]
-  );
-  return r.rows[0]?.c || 0;
 }
 
 async function recordMessage(client, { waId, direction, role, content, waMessageId = null, messageType = "text" }) {
@@ -130,9 +135,29 @@ async function getHistory(client, waId, limit = 16) {
     [waId, limit]
   );
   return r.rows.reverse().map((m) => ({
-    role: m.role === "assistant" ? "assistant" : "user",
+    role: m.role === "assistant" || m.role === "director" ? "assistant" : "user",
     content: m.content,
   }));
+}
+
+async function latestDirectorMessageAt(client, waId) {
+  const r = await client.query(
+    `SELECT created_at FROM messages WHERE wa_id=$1 AND role='director' ORDER BY created_at DESC LIMIT 1`,
+    [waId]
+  );
+  return r.rows[0]?.created_at || null;
+}
+
+async function directorRepliedToday(client, waId) {
+  const at = await latestDirectorMessageAt(client, waId);
+  if (!at) return false;
+  return sameLocalDay(new Date(at), new Date());
+}
+
+async function resetPausedForNewDay(client, waId, conv) {
+  if (conv?.status !== "ai_paused_for_director") return;
+  await client.query(`UPDATE conversations SET status='open', updated_at=NOW() WHERE wa_id=$1`, [waId]);
+  await client.query(`UPDATE handoffs SET status='resumed', resolved_at=NOW() WHERE wa_id=$1 AND status='open'`, [waId]);
 }
 
 function detectContextNote(text, { missedCall = false, askedDirector = false, angry = false } = {}) {
@@ -229,20 +254,37 @@ export async function handleInboundMessage({ from, name, text, waMessageId, mess
       [waId, waMessageId]
     );
 
-    if (conv?.status === "ai_paused_for_director") {
-      const resumed = await maybeResumeConversation(client, waId);
-      if (!resumed) return; // director still active
-    }
+    const prev = await getLastMessageBeforeCurrent(client, waId, waMessageId);
+    const isBurst = prev?.role === "user";
 
     if (isMissedCall) {
+      await clearPendingReply(client, waId);
       await setPendingReply(client, waId, "missed_call", new Date().toISOString());
       return;
     }
 
-    const recentCount = await countRecentUserMessages(client, waId, 2 * 60 * 1000);
-    const last = await getLastMessageBeforeCurrent(client, waId, waMessageId);
-    const lastWasUserRecent = last?.role === "user" && (Date.now() - new Date(last.created_at).getTime() < 2 * 60 * 1000);
-    const isBurst = recentCount >= 2 || lastWasUserRecent;
+    const directorToday = await directorRepliedToday(client, waId);
+
+    if (directorToday) {
+      // Le directeur a déjà traité cette personne aujourd'hui : l'IA reste discrète.
+      if (isBurst) {
+        await clearPendingReply(client, waId);
+        await setPendingReply(client, waId, "burst", new Date().toISOString());
+        return;
+      }
+      const contactRes = await client.query(`SELECT name FROM contacts WHERE wa_id=$1`, [waId]);
+      const contactName = contactRes.rows[0]?.name || name || "";
+      const history = await getHistory(client, waId, 12);
+      const decision = await decideAutoReply({ contactName, messages: history, lastUserText: text || "" });
+      await clearPendingReply(client, waId);
+      if (decision.reply) {
+        await setPendingReply(client, waId, "selective", new Date().toISOString());
+      }
+      return;
+    }
+
+    // Nouveau jour sans réponse du directeur : la conversation redevient normale.
+    await resetPausedForNewDay(client, waId, conv);
 
     if (isBurst) {
       await clearPendingReply(client, waId);
@@ -292,11 +334,7 @@ async function processOneDue(waId) {
     if (new Date(pending.due_at).getTime() > Date.now()) return false;
 
     if (conv.status === "ai_paused_for_director") {
-      const resumed = await maybeResumeConversation(client, waId);
-      if (!resumed) {
-        await clearPendingReply(client, waId);
-        return false;
-      }
+      await maybeResumeConversation(client, waId);
     }
 
     const dirRes = await client.query(

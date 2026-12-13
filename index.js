@@ -1,13 +1,16 @@
 import express from "express";
-import { initDb, getDbMode } from "./db.js";
+import { initDb, getDbMode, pingDb, closeDb } from "./db.js";
 import { processDueReplies, startScheduler, setSendTextImplementation, REPLY_DELAY_MS } from "./logic.js";
-import { startWhatsApp, getWaStatus, getQrDataUrl, sendWaText, requestPairingCode } from "./wa-baileys.js";
+import { startWhatsApp, getWaStatus, getQrDataUrl, sendWaText, requestPairingCode, shutdownWhatsApp, logoutWhatsApp, reconnectWhatsApp } from "./wa-baileys.js";
+import { startKeepAlive, stopKeepAlive, getKeepAliveStatus } from "./keepalive.js";
 
 const app = express();
 app.use(express.json({ limit: "1mb" }));
 
 const PORT = Number(process.env.PORT || 10000);
 const ADMIN_SECRET = process.env.ADMIN_SECRET || process.env.TICK_SECRET || "";
+const STARTED_AT = Date.now();
+let httpServer = null;
 
 function checkSecret(req, res) {
   if (!ADMIN_SECRET) return true;
@@ -23,37 +26,62 @@ function checkSecret(req, res) {
 app.get("/", (req, res) => {
   const s = getWaStatus();
   const secret = req.query.secret ? `?secret=${encodeURIComponent(req.query.secret)}` : "";
+  const secretVal = encodeURIComponent(req.query.secret || "");
+  const meLine = s.me ? `<p>Compte connecté: <b>${s.me.id || s.me.name || ""}</b></p>` : "";
+  const disconnectBtn = s.status === "open" || s.hasQr
+    ? `<form method="POST" action="/logout?secret=${secretVal}" style="display:inline" onsubmit="return confirm('Déconnecter le WhatsApp du Centre ?')"><button class="btn" style="background:#b22222;border:0;cursor:pointer">Déconnecter le WhatsApp</button></form>`
+    : "";
   res.type("html").send(`<!doctype html><html><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
   <title>Assistant Sagesse de Dieu</title>
   <style>body{font-family:sans-serif;padding:20px;max-width:720px;margin:auto;line-height:1.5}
   .card{border:1px solid #ddd;border-radius:10px;padding:16px;margin:12px 0}
   .ok{color:#0a7a2f;font-weight:bold}.warn{color:#b35a00;font-weight:bold}
-  a.btn{display:inline-block;background:#1f6feb;color:#fff;padding:10px 14px;border-radius:8px;text-decoration:none;margin:4px 0}
+  a.btn,button.btn{display:inline-block;background:#1f6feb;color:#fff;padding:10px 14px;border-radius:8px;text-decoration:none;margin:4px 0;font-size:15px}
   code{background:#f6f6f6;padding:2px 5px;border-radius:4px}</style></head>
   <body>
     <h2>Assistant WhatsApp IA — Centre Guérison La Sagesse de Dieu</h2>
     <div class="card">
       <p>Statut WhatsApp: <span class="${s.status === 'open' ? 'ok' : 'warn'}">${s.status}</span></p>
+      ${meLine}
       <p>Base de données: <b>${getDbMode()}</b></p>
+      <p>Keep-alive: <b>${getKeepAliveStatus().enabled ? `actif (${getKeepAliveStatus().intervalMs / 1000}s)` : 'inactif'}</b></p>
       <p>Délai réponse (1 message): <b>${REPLY_DELAY_MS / 1000}s</b></p>
       <p>${s.status === 'open' ? '✅ Connecté. L\'assistant répond automatiquement.' : '📱 Connecte le WhatsApp du Centre en scannant le QR code.'}</p>
       <p><a class="btn" href="/qr${secret}">Ouvrir la page de connexion QR</a></p>
+      <p><a class="btn" href="/reconnect${secret}">Reconnecter</a> ${disconnectBtn}</p>
     </div>
     <div class="card">
       <p><b>Règles actives</b></p>
       <ul>
-        <li>1 message reçu → réponse après 60s (seulement si le directeur n'a pas répondu)</li>
+        <li>1 message reçu → réponse après 60s (si le directeur n'a pas répondu aujourd'hui)</li>
         <li>2 messages d'affilée → réponse immédiate</li>
-        <li>Le directeur répond → l'IA se met en pause pour cette conversation</li>
+        <li>Directeur a déjà répondu aujourd'hui → l'IA lit et ne répond que si elle comprend ET que la personne attend une réponse immédiate ; sinon elle reste silencieuse, sauf au 2e message de suite</li>
+        <li>Salutations adaptées à l'heure (matin / après-midi / soir)</li>
         <li>Appel manqué → réponse immédiate</li>
-        <li>Réponses naturelles, humaines, compassionnelles (sans conseil médical/traitement/guérison)</li>
+        <li>Réponses naturelles et professionnelles (sans conseil médical/traitement/guérison)</li>
       </ul>
     </div>
   </body></html>`);
 });
 
-app.get("/health", (_req, res) => {
-  res.json({ ok: true, service: "assistant-sagesse-de-dieu", wa: getWaStatus(), db: getDbMode(), ts: new Date().toISOString() });
+app.get("/ping", (_req, res) => {
+  res.type("text/plain").send("pong");
+});
+
+app.get("/health", async (_req, res) => {
+  const mem = process.memoryUsage();
+  const dbOk = await pingDb();
+  res.status(dbOk ? 200 : 503).json({
+    ok: dbOk,
+    service: "assistant-sagesse-de-dieu",
+    wa: getWaStatus(),
+    db: getDbMode(),
+    dbOk,
+    keepAlive: getKeepAliveStatus(),
+    uptimeSeconds: Math.round((Date.now() - STARTED_AT) / 1000),
+    memoryMb: Math.round(mem.rss / 1048576),
+    ts: new Date().toISOString(),
+  });
 });
 
 app.get(["/qr", "/connect", "/connexion"], async (req, res) => {
@@ -71,7 +99,8 @@ app.get(["/qr", "/connect", "/connexion"], async (req, res) => {
     <div class="card"><p>Statut: <b class="${status.status === 'open' ? 'ok' : 'warn'}">${status.status}</b></p>
     <p class="${status.status === 'open' ? 'ok' : ''}">${status.status === 'open' ? '✅ WhatsApp connecté. L\'assistant IA est actif.' : '⏳ QR pas encore prêt. La page se rafraîchit automatiquement (10s)...'}</p>
     <p style="color:#666;font-size:14px">Dernière déconnexion: ${status.lastDisconnectReason ?? '-'}</p>
-    <p><a href="/qr${secret}">Rafraîchir</a> · <a href="/${secret}">Accueil</a></p></div>
+    <p><a href="/qr${secret}">Rafraîchir</a> · <a href="/${secret}">Accueil</a> · <a href="/reconnect${secret}">Reconnecter</a></p>
+    <form method="POST" action="/logout?secret=${secretVal}" onsubmit="return confirm('Déconnecter le WhatsApp du Centre ?')"><button style="background:#b22222;color:#fff;border:0;padding:10px 14px;border-radius:8px;font-size:15px;cursor:pointer">Déconnecter le WhatsApp</button></form></div>
     <div class="card"><h3>Option code de jumelage (si QR difficile)</h3>
       <form method="POST" action="/pairing-code?secret=${secretVal}">
         <p>Numéro WhatsApp du Centre (format international, sans +)</p>
@@ -103,6 +132,30 @@ app.post("/pairing-code", express.urlencoded({ extended: false }), async (req, r
     res.redirect(`/qr${secret}&paired=1`);
   } catch (e) {
     res.status(500).send(`Erreur: ${String(e?.message || e)} <a href="javascript:history.back()">Retour</a>`);
+  }
+});
+
+app.all(["/logout", "/disconnect"], async (req, res) => {
+  if (!checkSecret(req, res)) return;
+  try {
+    const wa = await logoutWhatsApp();
+    const secret = req.query.secret ? `?secret=${encodeURIComponent(req.query.secret)}` : "";
+    if (req.method === "GET") return res.redirect(`/qr${secret}`);
+    res.json({ ok: true, disconnected: true, wa });
+  } catch (e) {
+    res.status(500).json({ ok: false, error: e?.message || String(e) });
+  }
+});
+
+app.all("/reconnect", async (req, res) => {
+  if (!checkSecret(req, res)) return;
+  try {
+    const wa = await reconnectWhatsApp();
+    const secret = req.query.secret ? `?secret=${encodeURIComponent(req.query.secret)}` : "";
+    if (req.method === "GET") return res.redirect(`/qr${secret}`);
+    res.json({ ok: true, reconnecting: true, wa });
+  } catch (e) {
+    res.status(500).json({ ok: false, error: e?.message || String(e) });
   }
 });
 
@@ -140,14 +193,46 @@ app.use((err, _req, res, _next) => {
 async function main() {
   try { await initDb(); } catch (e) { console.error("DB init error:", e?.message || e); }
   setSendTextImplementation(sendWaText);
-  app.listen(PORT, "0.0.0.0", () => {
+  httpServer = app.listen(PORT, "0.0.0.0", () => {
     console.log(`assistant-sagesse-de-dieu listening on ${PORT}`);
     console.log(`reply delay: ${REPLY_DELAY_MS}ms`);
     console.log(`DB mode: ${getDbMode()}`);
+    startKeepAlive();
   });
   startScheduler();
   try { await startWhatsApp(); } catch (e) { console.error("WhatsApp start error", e?.message || e); }
 }
+
+let shuttingDown = false;
+async function shutdown(signal) {
+  if (shuttingDown) return;
+  shuttingDown = true;
+  console.log(`[shutdown] signal=${signal}, arrêt propre...`);
+  const forced = setTimeout(() => {
+    console.error("[shutdown] délai dépassé, sortie forcée");
+    process.exit(1);
+  }, 15000);
+  forced.unref();
+  stopKeepAlive();
+  try { await shutdownWhatsApp(); } catch (e) { console.error("WA shutdown error", e?.message || e); }
+  await new Promise((resolve) => {
+    if (!httpServer) return resolve();
+    httpServer.close(() => resolve());
+  });
+  try { await closeDb(); } catch (e) { console.error("DB close error", e?.message || e); }
+  clearTimeout(forced);
+  console.log("[shutdown] terminé");
+  process.exit(0);
+}
+
+process.on("SIGTERM", () => shutdown("SIGTERM"));
+process.on("SIGINT", () => shutdown("SIGINT"));
+process.on("unhandledRejection", (reason) => {
+  console.error("unhandledRejection", reason?.message || reason);
+});
+process.on("uncaughtException", (err) => {
+  console.error("uncaughtException", err?.stack || err);
+});
 
 main().catch((err) => {
   console.error("fatal startup error", err);

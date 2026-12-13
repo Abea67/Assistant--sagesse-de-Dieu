@@ -20,17 +20,46 @@ function getMode() {
   return mode;
 }
 
+const LOCAL_DB_RE = /(?:^|@|\/\/)(?:localhost|127\.0\.0\.1|::1)(?:[:/]|$)/i;
+
+// Retire sslmode/uselibpqcompat de l'URL pour éviter le warning pg-connection-string
+// (v9 traitera sslmode=require comme verify-full) et gérer le SSL explicitement ici.
+function normalizePgConnectionString(raw = "") {
+  const clean = String(raw)
+    .replace(/([?&])sslmode=[^&]*&?/gi, "$1")
+    .replace(/([?&])uselibpqcompat=[^&]*&?/gi, "$1")
+    .replace(/[?&]+$/g, "")
+    .replace(/\?&/g, "?")
+    .replace(/&&/g, "&");
+  return clean;
+}
+
+function resolveSsl(raw = "", clean = "") {
+  const override = String(process.env.PGSSL || process.env.DATABASE_SSL || "").toLowerCase();
+  if (override === "disable" || override === "false" || override === "off") return false;
+  if (LOCAL_DB_RE.test(raw) || LOCAL_DB_RE.test(clean)) return false;
+  if (override === "require" || override === "verify-full" || override === "true" || override === "on") {
+    return { rejectUnauthorized: true };
+  }
+  return { rejectUnauthorized: false };
+}
+
 async function getPgPool() {
   if (pgPool) return pgPool;
   const pg = await import("pg");
   const { Pool } = pg.default || pg;
-  const connectionString = process.env.DATABASE_URL;
+  const raw = process.env.DATABASE_URL || "";
+  const connectionString = normalizePgConnectionString(raw);
   pgPool = new Pool({
     connectionString,
-    ssl: connectionString.includes("localhost") || connectionString.includes("127.0.0.1")
-      ? false
-      : { rejectUnauthorized: false },
-    max: 5,
+    ssl: resolveSsl(raw, connectionString),
+    max: Number(process.env.PG_POOL_MAX || 5),
+    keepAlive: true,
+    idleTimeoutMillis: 30000,
+    connectionTimeoutMillis: 15000,
+  });
+  pgPool.on("error", (err) => {
+    console.error("pg pool error", err?.message || err);
   });
   return pgPool;
 }
@@ -283,4 +312,25 @@ export async function initDb() {
 
 export function getDbMode() {
   return getMode();
+}
+
+export async function pingDb() {
+  try {
+    await query("SELECT 1");
+    return true;
+  } catch (err) {
+    console.error("db ping error", err?.message || err);
+    return false;
+  }
+}
+
+export async function closeDb() {
+  if (pgPool) {
+    try { await pgPool.end(); } catch {}
+    pgPool = null;
+  }
+  if (sqliteDb) {
+    try { sqliteDb.close(); } catch {}
+    sqliteDb = null;
+  }
 }

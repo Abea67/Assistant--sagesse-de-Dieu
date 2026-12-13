@@ -22,3 +22,10 @@ services:
         sync: false
       - key: REPLY_DELAY_MS
         value: "60000"
+      - key: TIMEZONE
+        value: Africa/Abidjan
+      # Robot anti-veille : ping self toutes les 1s (60000 = 1 min suffit aussi)
+      - key: KEEPALIVE_MS
+        value: "1000"
+      - key: KEEPALIVE_DISABLED
+        value: "0"
