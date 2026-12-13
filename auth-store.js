@@ -1,5 +1,7 @@
-import { initAuthCreds, proto } from "@whiskeysockets/baileys";
+import baileys from "@whiskeysockets/baileys";
 import { query } from "./db.js";
+
+const { initAuthCreds, proto } = baileys;
 
 const KEY_PREFIX = "baileys:";
 

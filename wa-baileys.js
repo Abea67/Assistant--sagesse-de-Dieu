@@ -1,8 +1,7 @@
-import makeWASocket, {
-  DisconnectReason,
-  fetchLatestBaileysVersion,
-  makeCacheableSignalKeyStore,
-} from "@whiskeysockets/baileys";
+import baileys from "@whiskeysockets/baileys";
+
+const makeWASocket = typeof baileys === "function" ? baileys : baileys.default;
+const { DisconnectReason, fetchLatestBaileysVersion, makeCacheableSignalKeyStore } = baileys;
 import Pino from "pino";
 import QRCode from "qrcode";
 import { usePostgresAuthState, clearAuthState } from "./auth-store.js";
