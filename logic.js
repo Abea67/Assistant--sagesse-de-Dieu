@@ -1,5 +1,5 @@
 import { query, withClient } from "./db.js";
-import { generateReply, decideAutoReply } from "./ai.js";
+import { generateReply, decideAutoReply, greetingNow } from "./ai.js";
 
 const REPLY_DELAY_MS = Math.max(5000, Number(process.env.REPLY_DELAY_MS || 60000));
 const INACTIVITY_RESUME_MS = Math.max(60000, Number(process.env.DIRECTOR_INACTIVITY_RESUME_MS || 30 * 60 * 1000));
@@ -20,6 +20,12 @@ function sameLocalDay(a, b) {
 }
 
 let isReady = () => true;
+let showTyping = async () => {};
+
+// Affiche « en train d'écrire… » pendant la préparation de la réponse
+export function setTypingImplementation(fn) {
+  showTyping = fn;
+}
 
 export function setReadyCheck(fn) {
   isReady = fn;
@@ -173,6 +179,29 @@ async function latestDirectorMessageAt(client, waId) {
   return r.rows[0]?.created_at || null;
 }
 
+// Nombre de réponses de l'assistant depuis 00h (heure locale)
+async function repliesToday(client, waId) {
+  const r = await client.query(
+    `SELECT created_at FROM messages WHERE wa_id=$1 AND role='assistant' ORDER BY created_at DESC, id DESC LIMIT 200`,
+    [waId]
+  );
+  return r.rows.filter((m) => sameLocalDay(new Date(m.created_at), new Date())).length;
+}
+
+function introMessage(name, missedCall) {
+  const who = name ? ` ${name}` : "";
+  const call = missedCall ? " J'ai vu votre appel." : "";
+  return `${greetingNow()}${who}, je suis l'assistant automatique du directeur de Guérison la Sagesse de Dieu.${call} Le directeur est en consultation. Vous pouvez laisser vos messages pour lui, il les prendra en charge dès son retour. Si vous avez des questions, je serai ravi d'y répondre (vous avez droit à ${maxReplies()} réponses par jour). Je suis à votre écoute : que désirez-vous ?`;
+}
+
+const maxReplies = () => Number(process.env.MAX_REPLIES_PER_DAY) || 20;
+
+const FAREWELL = "C'était ma dernière réponse pour aujourd'hui. Je suis ravi d'avoir discuté avec vous. Vous pouvez encore laisser vos messages, le directeur les prendra en charge dès son retour. À demain pour la prochaine discussion ! Merci d'avoir contacté Guérison la Sagesse de Dieu.";
+
+const ONLY_GREETING = /^\s*(bonjour|bonsoir|salut|allo|all[ôo]|coucou|hello|hi|bjr|bsr|slt)?[\s!.,?]*(monsieur|madame|docteur|pasteur)?[\s!.,?]*$/i;
+
+const CONVERSATION_DELAY_MS = 800;
+
 async function directorRepliedToday(client, waId) {
   const at = await latestDirectorMessageAt(client, waId);
   if (!at) return false;
@@ -222,6 +251,7 @@ async function getLastMessageBeforeCurrent(client, waId, currentWaMessageId) {
 }
 
 export async function handleDirectorOutboundMessage({ to, jid = null, text, waMessageId, messageType = "text" }) {
+  console.log("[directeur] message envoyé depuis le téléphone du Centre");
   await withClient(async (client) => {
     const waId = await resolveWaId(client, to, jid);
     if (!waId) return;
@@ -242,6 +272,7 @@ export async function handleDirectorOutboundMessage({ to, jid = null, text, waMe
 
 export async function handleInboundMessage({ from, jid = null, name, text, waMessageId, messageType = "text", isMissedCall = false }) {
   let emergency = null;
+  let wakeIn = null;
   await withClient(async (client) => {
     const waId = await resolveWaId(client, from, jid);
     if (!waId) return;
@@ -251,6 +282,7 @@ export async function handleInboundMessage({ from, jid = null, name, text, waMes
     const conv = await getConversation(client, waId);
 
     if (director) {
+      console.log("[silence] message venant d'un numéro de DIRECTOR_NUMBERS", waId);
       await recordMessage(client, {
         waId,
         direction: "in",
@@ -289,9 +321,14 @@ export async function handleInboundMessage({ from, jid = null, name, text, waMes
     const prev = await getLastMessageBeforeCurrent(client, waId, waMessageId);
     const isBurst = prev?.role === "user";
 
+    const used = await repliesToday(client, waId);
+
+    // Appel manqué : un seul message par jour, même après 30 appels
     if (isMissedCall) {
+      if (used > 0) return;
       await clearPendingReply(client, waId);
       await setPendingReply(client, waId, "missed_call", new Date().toISOString());
+      wakeIn = 0;
       return;
     }
 
@@ -309,6 +346,7 @@ export async function handleInboundMessage({ from, jid = null, name, text, waMes
       const history = await getHistory(client, waId, 12);
       const decision = await decideAutoReply({ contactName, messages: history, lastUserText: text || "" });
       await clearPendingReply(client, waId);
+      if (!decision.reply) console.log("[silence] directeur actif aujourd'hui, message sans question", waId);
       if (decision.reply) {
         await setPendingReply(client, waId, "selective", new Date().toISOString());
       }
@@ -318,14 +356,25 @@ export async function handleInboundMessage({ from, jid = null, name, text, waMes
     // Nouveau jour sans réponse du directeur : la conversation redevient normale.
     await resetPausedForNewDay(client, waId, conv);
 
-    if (isBurst) {
+    if (used > 0) {
+      // Conversation lancée : réponse presque instantanée
+      await clearPendingReply(client, waId);
+      await setPendingReply(client, waId, "conversation", new Date(Date.now() + CONVERSATION_DELAY_MS).toISOString());
+      wakeIn = CONVERSATION_DELAY_MS;
+    } else if (isBurst) {
       await clearPendingReply(client, waId);
       await setPendingReply(client, waId, "burst", new Date().toISOString());
+      wakeIn = 0;
     } else {
       const due = new Date(Date.now() + REPLY_DELAY_MS).toISOString();
       await setPendingReply(client, waId, "single_message", due);
     }
   });
+
+  // Ne pas attendre le prochain passage du planificateur
+  if (wakeIn !== null) {
+    setTimeout(() => processDueReplies({ limit: 20 }).catch((e) => console.error("envoi rapide", e?.message || e)), wakeIn + 200);
+  }
 
   if (emergency && isReady()) {
     await processDueReplies({ limit: 20 });
@@ -359,6 +408,12 @@ export async function processDueReplies({ limit = 10 } = {}) {
       console.error("processDueReplies error", row.wa_id, err?.message || err);
     } finally {
       inFlight.delete(row.wa_id);
+    }
+    // Un message arrivé pendant la rédaction est traité sans attendre
+    const again = await query(`SELECT due_at FROM pending_replies WHERE wa_id=$1`, [row.wa_id]);
+    if (again.rows[0]) {
+      const ms = new Date(again.rows[0].due_at).getTime() - Date.now();
+      if (ms < 5000) setTimeout(() => processDueReplies({ limit: 20 }).catch(() => {}), Math.max(ms, 0) + 1000);
     }
   }
   return { checked: due.rowCount, sent };
@@ -410,19 +465,17 @@ async function answer(client, waId, pending) {
     );
     return r.rowCount > 0;
   };
-  if (!emergency && (await directorWrote())) return false;
+  if (!emergency && (await directorWrote())) {
+    console.log("[silence] le directeur a répondu", waId);
+    return false;
+  }
   if (!emergency) await maybeResumeConversation(client, waId);
 
-  // Limite par personne sur 24 h pour que le quota reste partagé (urgences exemptées)
-  const max = Number(process.env.MAX_REPLIES_PER_DAY) || 20;
-  let used = 0;
-  if (!emergency) {
-    const r = await client.query(
-      `SELECT COUNT(*) AS n FROM messages WHERE wa_id=$1 AND role='assistant' AND created_at >= $2`,
-      [waId, new Date(Date.now() - 86400000).toISOString()]
-    );
-    used = Number(r.rows[0]?.n || 0);
-    if (used >= max) return false;
+  // Limite par personne, remise à zéro à 00h (urgences exemptées)
+  const used = await repliesToday(client, waId);
+  if (!emergency && used >= maxReplies()) {
+    console.log("[silence] limite du jour atteinte", waId);
+    return false;
   }
 
   let aiText = EMERGENCY_REPLY;
@@ -437,7 +490,23 @@ async function answer(client, waId, pending) {
       askedDirector: asksDirector(lastUserText),
       angry: looksAngry(lastUserText),
     });
-    aiText = await generateReply({ contactName, messages: history, contextNote });
+    const contactJid = await client.query(`SELECT jid FROM contacts WHERE wa_id=$1`, [waId]);
+    Promise.resolve(showTyping(contactJid.rows[0]?.jid || waId)).catch(() => {});
+    const first = used === 0;
+    const missedCall = pending.reason === "missed_call";
+    if (/^\[(Message vocal|Vidéo) trop long\]/.test(lastUserText)) {
+      const notice = "J'ai bien noté votre message pour le directeur, mais il est trop long pour que je le comprenne. Si vous voulez une réponse maintenant, écrivez-moi ou envoyez un vocal plus court (3 minutes au maximum).";
+      aiText = first ? `${introMessage(contactName, false)}\n\n${notice}` : notice;
+    } else if (first && (missedCall || ONLY_GREETING.test(lastUserText))) {
+      aiText = introMessage(contactName, missedCall);
+    } else {
+      const answerText = await generateReply({
+        contactName,
+        messages: history,
+        contextNote: `${contextNote} ${first ? "Tu viens de te présenter et de saluer : réponds seulement à la question." : "Conversation en cours : ne salue pas et ne te présente pas à nouveau."}`,
+      });
+      aiText = first ? `${introMessage(contactName, false)}\n\n${answerText}` : answerText;
+    }
 
     // Dernière vérification : le directeur ou la personne a-t-il écrit entre-temps ?
     if (await directorWrote()) return false;
@@ -445,8 +514,8 @@ async function answer(client, waId, pending) {
     if (newer.rowCount > 0) return false;
   }
 
-  if (!emergency && used === max - 1) {
-    aiText += "\n\nNous avons beaucoup échangé aujourd'hui. Le directeur prendra la suite dès que possible.";
+  if (!emergency && used === maxReplies() - 1) {
+    aiText += `\n\n${FAREWELL}`;
   }
 
   const contact = await client.query(`SELECT jid FROM contacts WHERE wa_id=$1`, [waId]);

@@ -1,9 +1,11 @@
 import * as ns from "@whiskeysockets/baileys";
 import Pino from "pino";
 import QRCode from "qrcode";
+import { isMedia, mediaToText } from "./media.js";
+import { randomBytes } from "node:crypto";
 import { usePostgresAuthState, clearAuthState } from "./auth-store.js";
 import { handleInboundMessage, handleDirectorOutboundMessage, processDueReplies } from "./logic.js";
-import { normalizeWaId } from "./logic.js";
+import { normalizeWaId, setTypingImplementation } from "./logic.js";
 
 // Compatible avec les deux formats de Baileys (CommonJS et ESM)
 const baileys = { ...ns.default, ...ns };
@@ -110,15 +112,28 @@ export function isWaReady() {
 export async function sendWaText(toWaId, text) {
   if (!sock) throw new Error("WhatsApp non connecté");
   const jid = String(toWaId).includes("@") ? String(toWaId) : `${normalizeWaId(toWaId)}@s.whatsapp.net`;
-  const result = await sock.sendMessage(jid, { text });
+  // Identifiant mémorisé AVANT l'envoi : la réponse du bot n'est jamais prise pour celle du directeur
+  const messageId = "3EB0" + randomBytes(9).toString("hex").toUpperCase();
+  rememberSelfSent(messageId);
+  const result = await sock.sendMessage(jid, { text }, { messageId });
   rememberSelfSent(result?.key?.id);
   return result;
 }
 
+setTypingImplementation(async (to) => {
+  if (!sock) return;
+  const jid = String(to).includes("@") ? String(to) : `${normalizeWaId(to)}@s.whatsapp.net`;
+  await sock.sendPresenceUpdate("composing", jid);
+});
+
+const acceptedCalls = new Set();
+
 async function handleCallEvents(calls = []) {
   for (const call of calls) {
     const status = String(call.status || "").toLowerCase();
-    const isMissed = ["timeout", "reject", "missed"].includes(status);
+    if (status === "accept") acceptedCalls.add(call.id);
+    // Appel terminé sans avoir été décroché (le doublon est ignoré grâce à l'identifiant)
+    const isMissed = ["timeout", "reject", "missed", "terminate"].includes(status) && !acceptedCalls.has(call.id);
     if (!isMissed) continue;
     const jid = cleanJid(call.from || call.chatId || "");
     if (!isPrivateJid(jid) || call.isGroup) continue;
@@ -249,11 +264,25 @@ export async function startWhatsApp() {
               messageType,
             });
           } else {
+            let inboundText = text;
+            const directors = (process.env.DIRECTOR_NUMBERS || "").split(",").map(normalizeWaId);
+            if (isMedia(messageType) && !directors.includes(number)) {
+              s.sendPresenceUpdate("composing", remoteJid).catch(() => {});
+              inboundText = await mediaToText({
+                type: messageType,
+                node: content[messageType],
+                caption: content[messageType]?.caption || "",
+                sender: number,
+                download: () => baileys.downloadMediaMessage(
+                  { ...msg, message: content }, "buffer", {}, { logger, reuploadRequest: s.updateMediaMessage }
+                ),
+              });
+            }
             await handleInboundMessage({
               from: number,
               jid: remoteJid,
               name: msg.pushName || "",
-              text,
+              text: inboundText,
               waMessageId,
               messageType,
               isMissedCall: false,
