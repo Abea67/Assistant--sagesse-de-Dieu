@@ -2,13 +2,12 @@
   "name": "assistant-sagesse-de-dieu",
   "version": "3.0.0",
   "description": "Assistant WhatsApp IA pour le Centre Guérison La Sagesse de Dieu (Render, sans Meta Cloud API)",
-  "main": "src/index.js",
+  "main": "index.js",
   "type": "module",
   "scripts": {
-    "start": "node src/index.js",
-    "dev": "node --watch src/index.js",
-    "check": "node --check src/index.js && node --check src/db.js && node --check src/ai.js && node --check src/logic.js && node --check src/wa-baileys.js && node --check src/auth-store.js",
-    "db:init": "node src/init-db.js"
+    "start": "node index.js",
+    "dev": "node --watch index.js",
+    "db:init": "node init-db.js"
   },
   "engines": {
     "node": ">=20"
