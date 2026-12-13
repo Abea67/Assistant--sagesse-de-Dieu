@@ -3,7 +3,7 @@ import path from "node:path";
 import { fileURLToPath } from "node:url";
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
-const DATA_DIR = process.env.DATA_DIR || path.join(__dirname, "..", "data");
+const DATA_DIR = process.env.DATA_DIR || path.join(__dirname, "data");
 const SQLITE_PATH = process.env.SQLITE_PATH || path.join(DATA_DIR, "assistant.db");
 
 let pgPool = null;
@@ -79,8 +79,6 @@ function convertPgToSqlite(sql) {
   let s = sql;
   // Strip FOR UPDATE (not supported/needed in sqlite single-process)
   s = s.replace(/\s+FOR\s+UPDATE\b/gi, "");
-  // $1,$2 -> ?
-  s = s.replace(/\$\d+/g, "?");
   // NOW() -> ISO UTC
   s = s.replace(/\bNOW\(\)/gi, "strftime('%Y-%m-%dT%H:%M:%SZ','now')");
   // types
@@ -118,8 +116,10 @@ function normalizeArgsForSqlite(_sql, params) {
 
 function sqliteRun(sql, params = []) {
   const db = sqliteDb;
-  const s = convertPgToSqlite(sql);
-  const args = normalizeArgsForSqlite(s, params);
+  // $n -> ? en respectant le numéro du paramètre (l'ordre peut différer)
+  const ordered = [];
+  const s = convertPgToSqlite(sql).replace(/\$(\d+)/g, (_, n) => { ordered.push(params[n - 1]); return "?"; });
+  const args = normalizeArgsForSqlite(s, ordered);
   const trimmed = s.trim().toUpperCase();
   const isSelect = trimmed.startsWith("SELECT") || trimmed.startsWith("WITH") || trimmed.startsWith("PRAGMA");
   const hasReturning = /\bRETURNING\b/i.test(s);
@@ -300,6 +300,16 @@ CREATE TABLE IF NOT EXISTS wa_auth (
 `;
 
 export async function initDb() {
+  await createSchema();
+  // Migration : adresse WhatsApp complète (@s.whatsapp.net ou @lid)
+  try {
+    await query("ALTER TABLE contacts ADD COLUMN jid TEXT");
+  } catch (err) {
+    if (!/duplicate column|already exists/i.test(err?.message || "")) throw err;
+  }
+}
+
+async function createSchema() {
   if (getMode() === "postgres") {
     await query(PG_SCHEMA);
     console.log("DB Postgres initialisée");

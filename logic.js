@@ -3,7 +3,7 @@ import { generateReply, decideAutoReply } from "./ai.js";
 
 const REPLY_DELAY_MS = Math.max(5000, Number(process.env.REPLY_DELAY_MS || 60000));
 const INACTIVITY_RESUME_MS = Math.max(60000, Number(process.env.DIRECTOR_INACTIVITY_RESUME_MS || 30 * 60 * 1000));
-const TIMEZONE = process.env.TIMEZONE || process.env.TZ_NAME || "Africa/Abidjan";
+const TIMEZONE = process.env.TIMEZONE || process.env.TZ_NAME || "Africa/Porto-Novo";
 
 function localDateKey(d) {
   try {
@@ -18,6 +18,21 @@ function localDateKey(d) {
 function sameLocalDay(a, b) {
   return localDateKey(a) === localDateKey(b);
 }
+
+let isReady = () => true;
+
+export function setReadyCheck(fn) {
+  isReady = fn;
+}
+
+// Détection volontairement large : mieux vaut un message de sécurité en trop.
+const EMERGENCY_RE = /suicid|me tuer|me donner la mort|envie de mourir|veux mourir|en finir avec (la|ma) vie|mettre fin à (mes jours|ma vie)|ne (veux|peux) plus vivre|(ne )?respire (plus|pas)|du mal à respirer|inconscient|évanoui|convulsion|h[ée]morragie|saigne beaucoup|crise cardiaque|empoisonn|overdose|va me tuer|veut me tuer/i;
+
+export function isEmergency(text = "") {
+  return EMERGENCY_RE.test(String(text).replace(/[’]/g, "'"));
+}
+
+const EMERGENCY_REPLY = "Je suis un assistant automatique et ce que vous décrivez est urgent. Appelez tout de suite le SAMU au 112 ou les pompiers au 118 (Bénin), ou rendez-vous aux urgences les plus proches. Ne restez pas seul(e) : prévenez maintenant une personne près de vous. Je signale aussi votre message au directeur.";
 
 let sendTextImpl = async () => { throw new Error("sendTextImpl non configuré"); };
 
@@ -41,7 +56,16 @@ function isDirectorNumber(waId) {
   return directors.includes(normalizeWaId(waId));
 }
 
-async function ensureContact(client, waId, name, isDirector = false) {
+// Retrouve le même contact qu'il arrive par son numéro ou par son identifiant @lid
+async function resolveWaId(client, from, jid) {
+  if (jid) {
+    const r = await client.query(`SELECT wa_id FROM contacts WHERE jid=$1 LIMIT 1`, [jid]);
+    if (r.rows[0]) return r.rows[0].wa_id;
+  }
+  return normalizeWaId(from);
+}
+
+async function ensureContact(client, waId, name, isDirector = false, jid = null) {
   const safeName = sanitizeText(name) || null;
   await client.query(
     `INSERT INTO contacts (wa_id, name, is_director, created_at, updated_at)
@@ -52,6 +76,7 @@ async function ensureContact(client, waId, name, isDirector = false) {
          updated_at = NOW()`,
     [waId, safeName, isDirector]
   );
+  if (jid) await client.query(`UPDATE contacts SET jid=$2 WHERE wa_id=$1`, [waId, jid]);
   await client.query(
     `INSERT INTO conversations (wa_id, status, updated_at)
      VALUES ($1, 'open', NOW())
@@ -67,7 +92,7 @@ async function getConversation(client, waId) {
 
 async function getLastMessage(client, waId) {
   const r = await client.query(
-    `SELECT role, direction, created_at FROM messages WHERE wa_id = $1 ORDER BY created_at DESC LIMIT 1`,
+    `SELECT role, direction, created_at FROM messages WHERE wa_id = $1 ORDER BY created_at DESC, id DESC LIMIT 1`,
     [waId]
   );
   return r.rows[0] || null;
@@ -131,7 +156,7 @@ async function maybeResumeConversation(client, waId) {
 
 async function getHistory(client, waId, limit = 16) {
   const r = await client.query(
-    `SELECT role, content FROM messages WHERE wa_id = $1 ORDER BY created_at DESC LIMIT $2`,
+    `SELECT role, content FROM messages WHERE wa_id = $1 ORDER BY created_at DESC, id DESC LIMIT $2`,
     [waId, limit]
   );
   return r.rows.reverse().map((m) => ({
@@ -142,7 +167,7 @@ async function getHistory(client, waId, limit = 16) {
 
 async function latestDirectorMessageAt(client, waId) {
   const r = await client.query(
-    `SELECT created_at FROM messages WHERE wa_id=$1 AND role='director' ORDER BY created_at DESC LIMIT 1`,
+    `SELECT created_at FROM messages WHERE wa_id=$1 AND role='director' ORDER BY created_at DESC, id DESC LIMIT 1`,
     [waId]
   );
   return r.rows[0]?.created_at || null;
@@ -182,7 +207,7 @@ function asksDirector(text = "") {
 async function getLastMessageBeforeCurrent(client, waId, currentWaMessageId) {
   if (!currentWaMessageId) {
     const r = await client.query(
-      `SELECT role, created_at FROM messages WHERE wa_id=$1 ORDER BY created_at DESC OFFSET 1 LIMIT 1`,
+      `SELECT role, created_at FROM messages WHERE wa_id=$1 ORDER BY created_at DESC, id DESC OFFSET 1 LIMIT 1`,
       [waId]
     );
     return r.rows[0] || null;
@@ -190,17 +215,17 @@ async function getLastMessageBeforeCurrent(client, waId, currentWaMessageId) {
   const r = await client.query(
     `SELECT role, created_at FROM messages
      WHERE wa_id=$1 AND (wa_message_id IS DISTINCT FROM $2)
-     ORDER BY created_at DESC LIMIT 1`,
+     ORDER BY created_at DESC, id DESC LIMIT 1`,
     [waId, currentWaMessageId]
   );
   return r.rows[0] || null;
 }
 
-export async function handleDirectorOutboundMessage({ to, text, waMessageId, messageType = "text" }) {
-  const waId = normalizeWaId(to);
-  if (!waId) return;
+export async function handleDirectorOutboundMessage({ to, jid = null, text, waMessageId, messageType = "text" }) {
   await withClient(async (client) => {
-    await ensureContact(client, waId, "", false);
+    const waId = await resolveWaId(client, to, jid);
+    if (!waId) return;
+    await ensureContact(client, waId, "", false, jid);
     const inserted = await recordMessage(client, {
       waId,
       direction: "out",
@@ -215,15 +240,14 @@ export async function handleDirectorOutboundMessage({ to, text, waMessageId, mes
   });
 }
 
-export async function handleInboundMessage({ from, name, text, waMessageId, messageType = "text", isMissedCall = false }) {
-  const waId = normalizeWaId(from);
-  if (!waId) return;
-
-  // If this is actually the director's own number texting in
-  const director = isDirectorNumber(waId);
-
+export async function handleInboundMessage({ from, jid = null, name, text, waMessageId, messageType = "text", isMissedCall = false }) {
+  let emergency = null;
   await withClient(async (client) => {
-    await ensureContact(client, waId, name, director);
+    const waId = await resolveWaId(client, from, jid);
+    if (!waId) return;
+    // Message venant du numéro du directeur lui-même
+    const director = isDirectorNumber(waId);
+    await ensureContact(client, waId, name, director, jid);
     const conv = await getConversation(client, waId);
 
     if (director) {
@@ -253,6 +277,14 @@ export async function handleInboundMessage({ from, name, text, waMessageId, mess
       `UPDATE conversations SET last_user_message_at=NOW(), last_incoming_at=NOW(), updated_at=NOW(), last_seen_message_id=$2 WHERE wa_id=$1`,
       [waId, waMessageId]
     );
+
+    // Urgence vitale : passe avant toutes les règles de silence
+    if (isEmergency(text)) {
+      await clearPendingReply(client, waId);
+      await setPendingReply(client, waId, "emergency", new Date().toISOString());
+      emergency = { waId, name: name || waId, text };
+      return;
+    }
 
     const prev = await getLastMessageBeforeCurrent(client, waId, waMessageId);
     const isBurst = prev?.role === "user";
@@ -294,26 +326,39 @@ export async function handleInboundMessage({ from, name, text, waMessageId, mess
       await setPendingReply(client, waId, "single_message", due);
     }
   });
+
+  if (emergency && isReady()) {
+    await processDueReplies({ limit: 20 });
+    const directors = (process.env.DIRECTOR_NUMBERS || "").split(",").map(normalizeWaId).filter(Boolean);
+    for (const d of directors) {
+      try {
+        await sendTextImpl(d, `URGENT : ${emergency.name} (+${emergency.waId}) a écrit : « ${sanitizeText(emergency.text).slice(0, 500)} »`);
+      } catch (e) {
+        console.error("alerte directeur impossible", e?.message || e);
+      }
+    }
+  }
 }
 
+const inFlight = new Set();
+
 export async function processDueReplies({ limit = 10 } = {}) {
+  if (!isReady()) return { checked: 0, sent: 0 };
   const due = await query(
-    `SELECT p.wa_id, p.reason, p.due_at
-     FROM pending_replies p
-     JOIN conversations conv ON conv.wa_id = p.wa_id
-     WHERE p.due_at <= NOW()
-     ORDER BY p.due_at ASC
-     LIMIT $1`,
-    [limit]
+    `SELECT wa_id FROM pending_replies WHERE due_at <= $1 ORDER BY due_at ASC LIMIT $2`,
+    [new Date().toISOString(), limit]
   );
 
   let sent = 0;
   for (const row of due.rows) {
+    if (inFlight.has(row.wa_id)) continue;
+    inFlight.add(row.wa_id);
     try {
-      const did = await processOneDue(row.wa_id);
-      if (did) sent += 1;
+      if (await processOneDue(row.wa_id)) sent += 1;
     } catch (err) {
       console.error("processDueReplies error", row.wa_id, err?.message || err);
+    } finally {
+      inFlight.delete(row.wa_id);
     }
   }
   return { checked: due.rowCount, sent };
@@ -321,94 +366,101 @@ export async function processDueReplies({ limit = 10 } = {}) {
 
 async function processOneDue(waId) {
   return withClient(async (client) => {
-    const convRes = await client.query(`SELECT * FROM conversations WHERE wa_id=$1 FOR UPDATE`, [waId]);
-    const conv = convRes.rows[0];
-    if (!conv) {
-      await client.query(`DELETE FROM pending_replies WHERE wa_id=$1`, [waId]);
-      return false;
-    }
-
-    const pRes = await client.query(`SELECT * FROM pending_replies WHERE wa_id=$1 FOR UPDATE`, [waId]);
-    const pending = pRes.rows[0];
+    // Réservation atomique : une seule exécution peut prendre cette réponse
+    const claim = await client.query(
+      `DELETE FROM pending_replies WHERE wa_id=$1 AND due_at <= $2 RETURNING *`,
+      [waId, new Date().toISOString()]
+    );
+    const pending = claim.rows[0];
     if (!pending) return false;
-    if (new Date(pending.due_at).getTime() > Date.now()) return false;
-
-    if (conv.status === "ai_paused_for_director") {
-      await maybeResumeConversation(client, waId);
+    await client.query(`UPDATE conversations SET pending_due_at=NULL, pending_reason=NULL WHERE wa_id=$1`, [waId]);
+    try {
+      return await answer(client, waId, pending);
+    } catch (err) {
+      // Échec d'envoi : nouvel essai dans 1 min, sans écraser une attente plus récente
+      await client.query(
+        `INSERT INTO pending_replies (wa_id, due_at, reason) VALUES ($1, $2, $3) ON CONFLICT (wa_id) DO NOTHING`,
+        [waId, new Date(Date.now() + 60000).toISOString(), pending.reason]
+      );
+      throw err;
     }
+  });
+}
 
-    const dirRes = await client.query(
-      `SELECT created_at FROM messages WHERE wa_id=$1 AND role='director' ORDER BY created_at DESC LIMIT 1`,
-      [waId]
+async function answer(client, waId, pending) {
+  const convRes = await client.query(`SELECT * FROM conversations WHERE wa_id=$1`, [waId]);
+  const conv = convRes.rows[0];
+  if (!conv) return false;
+
+  const newestUser = await client.query(
+    `SELECT created_at, content FROM messages WHERE wa_id=$1 AND role='user' ORDER BY created_at DESC, id DESC LIMIT 1`,
+    [waId]
+  );
+  const newest = newestUser.rows[0];
+  if (!newest) return false;
+  // Trop ancien (panne prolongée) : on ne répond pas des heures plus tard
+  if (pending.reason !== "emergency" && Date.now() - new Date(newest.created_at).getTime() > 6 * 3600 * 1000) return false;
+
+  const emergency = pending.reason === "emergency";
+
+  const directorWrote = async () => {
+    const r = await client.query(
+      `SELECT 1 FROM messages WHERE wa_id=$1 AND role='director' AND created_at >= $2 LIMIT 1`,
+      [waId, newest.created_at]
     );
-    const lastDirector = dirRes.rows[0]?.created_at ? new Date(dirRes.rows[0].created_at).getTime() : 0;
-    const lastUser = conv.last_user_message_at ? new Date(conv.last_user_message_at).getTime() : 0;
-    if (lastDirector && lastUser && lastDirector >= lastUser) {
-      await clearPendingReply(client, waId);
-      await client.query(`UPDATE conversations SET status='ai_paused_for_director', updated_at=NOW() WHERE wa_id=$1`, [waId]);
-      return false;
-    }
+    return r.rowCount > 0;
+  };
+  if (!emergency && (await directorWrote())) return false;
+  if (!emergency) await maybeResumeConversation(client, waId);
 
-    const newestUser = await client.query(
-      `SELECT created_at, content FROM messages WHERE wa_id=$1 AND role='user' ORDER BY created_at DESC LIMIT 1`,
-      [waId]
+  // Limite par personne sur 24 h pour que le quota reste partagé (urgences exemptées)
+  const max = Number(process.env.MAX_REPLIES_PER_DAY) || 20;
+  let used = 0;
+  if (!emergency) {
+    const r = await client.query(
+      `SELECT COUNT(*) AS n FROM messages WHERE wa_id=$1 AND role='assistant' AND created_at >= $2`,
+      [waId, new Date(Date.now() - 86400000).toISOString()]
     );
-    const newest = newestUser.rows[0];
-    if (!newest) {
-      await clearPendingReply(client, waId);
-      return false;
-    }
+    used = Number(r.rows[0]?.n || 0);
+    if (used >= max) return false;
+  }
 
-    if (pending.reason === "single_message") {
-      const age = Date.now() - new Date(newest.created_at).getTime();
-      if (age < REPLY_DELAY_MS - 1000) {
-        const due = new Date(new Date(newest.created_at).getTime() + REPLY_DELAY_MS).toISOString();
-        await setPendingReply(client, waId, "single_message", due);
-        return false;
-      }
-    }
-
+  let aiText = EMERGENCY_REPLY;
+  if (!emergency) {
     const contactRes = await client.query(`SELECT name FROM contacts WHERE wa_id=$1`, [waId]);
     const contactName = contactRes.rows[0]?.name || "";
     const history = await getHistory(client, waId, 16);
-    const lastUserText = [...history].reverse().find((m) => m.role === "user")?.content || newest.content || "";
+    if (history.length === 0) return false;
+    const lastUserText = newest.content || "";
     const contextNote = detectContextNote(lastUserText, {
-      missedCall: pending.reason === "missed_call" || /appel whatsapp manqué/i.test(lastUserText),
+      missedCall: pending.reason === "missed_call",
       askedDirector: asksDirector(lastUserText),
       angry: looksAngry(lastUserText),
     });
+    aiText = await generateReply({ contactName, messages: history, contextNote });
 
-    if (history.length === 0) {
-      await clearPendingReply(client, waId);
-      return false;
-    }
+    // Dernière vérification : le directeur ou la personne a-t-il écrit entre-temps ?
+    if (await directorWrote()) return false;
+    const newer = await client.query(`SELECT 1 FROM pending_replies WHERE wa_id=$1`, [waId]);
+    if (newer.rowCount > 0) return false;
+  }
 
-    const aiText = await generateReply({ contactName, messages: history, contextNote });
+  if (!emergency && used === max - 1) {
+    aiText += "\n\nNous avons beaucoup échangé aujourd'hui. Le directeur prendra la suite dès que possible.";
+  }
 
-    // final director check before send
-    const dirCheck = await client.query(
-      `SELECT 1 FROM messages WHERE wa_id=$1 AND role='director' AND created_at >= $2 LIMIT 1`,
-      [waId, conv.last_user_message_at || new Date(Date.now() - REPLY_DELAY_MS).toISOString()]
-    );
-    if (dirCheck.rowCount > 0) {
-      await clearPendingReply(client, waId);
-      await client.query(`UPDATE conversations SET status='ai_paused_for_director', updated_at=NOW() WHERE wa_id=$1`, [waId]);
-      return false;
-    }
-
-    await sendTextImpl(waId, aiText);
-    await recordMessage(client, {
-      waId,
-      direction: "out",
-      role: "assistant",
-      content: aiText,
-      waMessageId: null,
-      messageType: "text",
-    });
-    await client.query(`UPDATE conversations SET last_ai_reply_at=NOW(), updated_at=NOW() WHERE wa_id=$1`, [waId]);
-    await clearPendingReply(client, waId);
-    return true;
+  const contact = await client.query(`SELECT jid FROM contacts WHERE wa_id=$1`, [waId]);
+  const result = await sendTextImpl(contact.rows[0]?.jid || waId, aiText);
+  await recordMessage(client, {
+    waId,
+    direction: "out",
+    role: "assistant",
+    content: aiText,
+    waMessageId: result?.key?.id || null,
+    messageType: "text",
   });
+  await client.query(`UPDATE conversations SET last_ai_reply_at=NOW(), updated_at=NOW() WHERE wa_id=$1`, [waId]);
+  return true;
 }
 
 export function startScheduler() {

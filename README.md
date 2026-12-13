@@ -31,7 +31,7 @@ Sur ton téléphone/PC, crée un repo GitHub et envoie ce dossier `assistant-sag
 3. Variables d'environnement (Environment) :
    - `DATABASE_URL` = (ta valeur Neon)
    - `GROQ_API_KEY` = (ta clé Groq)
-   - `ADMIN_SECRET` = (un mot de passe long, ex: `Sagesse2026!SecretLong`)
+   - `ADMIN_SECRET` = (un mot de passe long, ex: `une phrase longue et unique, inventée par vous`)
    - `TICK_SECRET` = (le même ou un autre secret)
    - `DIRECTOR_NUMBERS` = numéro du directeur sans + (ex: `2250700000000`)
 4. Déployer.
@@ -61,3 +61,13 @@ Crée un cron gratuit sur https://cron-job.org :
 ## Si tu veux, je peux aussi
 - te préparer le repo GitHub propre (fichiers prêts)
 - te donner les valeurs exactes à copier/coller champ par champ sur Render
+
+## Sécurité et urgences
+
+- `ADMIN_SECRET` et `TICK_SECRET` sont obligatoires (lettres et chiffres, au moins 24 caractères). La page d'accueil s'ouvre avec `/?secret=...`.
+- Message évoquant un danger vital ou le suicide : réponse fixe immédiate (SAMU 112, pompiers 118) et alerte aux `DIRECTOR_NUMBERS`. La détection par mots-clés ne remplace pas une surveillance humaine.
+- Connexion non officielle (Baileys) : WhatsApp peut bloquer le numéro.
+
+Quota : relais automatique entre `gpt-oss-20b` et `gpt-oss-120b` ; maximum `MAX_REPLIES_PER_DAY` (20) réponses par personne sur 24 h, urgences exemptées.
+
+Troisième relais facultatif : `GEMINI_API_KEY`. Attention : en offre gratuite, Google utilise les messages envoyés pour améliorer ses produits.

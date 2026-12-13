@@ -9,7 +9,7 @@ services:
     autoDeploy: true
     envVars:
       - key: NODE_VERSION
-        value: 20
+        value: 22
       - key: DATABASE_URL
         sync: false
       - key: GROQ_API_KEY
@@ -22,10 +22,14 @@ services:
         sync: false
       - key: REPLY_DELAY_MS
         value: "60000"
+      - key: GEMINI_API_KEY
+        sync: false
+      - key: GROQ_MODEL
+        value: openai/gpt-oss-20b
       - key: TIMEZONE
-        value: Africa/Abidjan
-      # Robot anti-veille : ping self toutes les 1s (60000 = 1 min suffit aussi)
+        value: Africa/Porto-Novo
+      # Anti-veille : un ping par minute
       - key: KEEPALIVE_MS
-        value: "1000"
+        value: "60000"
       - key: KEEPALIVE_DISABLED
         value: "0"

@@ -1,7 +1,7 @@
 import express from "express";
 import { initDb, getDbMode, pingDb, closeDb } from "./db.js";
-import { processDueReplies, startScheduler, setSendTextImplementation, REPLY_DELAY_MS } from "./logic.js";
-import { startWhatsApp, getWaStatus, getQrDataUrl, sendWaText, requestPairingCode, shutdownWhatsApp, logoutWhatsApp, reconnectWhatsApp } from "./wa-baileys.js";
+import { processDueReplies, startScheduler, setSendTextImplementation, setReadyCheck, REPLY_DELAY_MS } from "./logic.js";
+import { startWhatsApp, getWaStatus, getQrDataUrl, sendWaText, isWaReady, requestPairingCode, shutdownWhatsApp, logoutWhatsApp, reconnectWhatsApp } from "./wa-baileys.js";
 import { startKeepAlive, stopKeepAlive, getKeepAliveStatus } from "./keepalive.js";
 
 const app = express();
@@ -13,7 +13,10 @@ const STARTED_AT = Date.now();
 let httpServer = null;
 
 function checkSecret(req, res) {
-  if (!ADMIN_SECRET) return true;
+  if (!ADMIN_SECRET) {
+    res.status(503).send("Définissez ADMIN_SECRET dans les variables d'environnement.");
+    return false;
+  }
   const provided = req.query.secret || req.headers["x-admin-secret"] || req.headers["x-tick-secret"];
   if (provided !== ADMIN_SECRET) {
     res.status(403).send(`<!doctype html><html><body style="font-family:sans-serif;padding:20px">
@@ -23,11 +26,14 @@ function checkSecret(req, res) {
   return true;
 }
 
+const esc = (v) => String(v ?? "").replace(/[&<>"']/g, (c) => `&#${c.charCodeAt(0)};`);
+
 app.get("/", (req, res) => {
+  if (!checkSecret(req, res)) return;
   const s = getWaStatus();
   const secret = req.query.secret ? `?secret=${encodeURIComponent(req.query.secret)}` : "";
   const secretVal = encodeURIComponent(req.query.secret || "");
-  const meLine = s.me ? `<p>Compte connecté: <b>${s.me.id || s.me.name || ""}</b></p>` : "";
+  const meLine = s.me ? `<p>Compte connecté: <b>${esc(s.me.id || s.me.name)}</b></p>` : "";
   const disconnectBtn = s.status === "open" || s.hasQr
     ? `<form method="POST" action="/logout?secret=${secretVal}" style="display:inline" onsubmit="return confirm('Déconnecter le WhatsApp du Centre ?')"><button class="btn" style="background:#b22222;border:0;cursor:pointer">Déconnecter le WhatsApp</button></form>`
     : "";
@@ -48,7 +54,7 @@ app.get("/", (req, res) => {
       <p>Délai réponse (1 message): <b>${REPLY_DELAY_MS / 1000}s</b></p>
       <p>${s.status === 'open' ? '✅ Connecté. L\'assistant répond automatiquement.' : '📱 Connecte le WhatsApp du Centre en scannant le QR code.'}</p>
       <p><a class="btn" href="/qr${secret}">Ouvrir la page de connexion QR</a></p>
-      <p><a class="btn" href="/reconnect${secret}">Reconnecter</a> ${disconnectBtn}</p>
+      <p><form method="POST" action="/reconnect?secret=${secretVal}" style="display:inline"><button class="btn" style="border:0;cursor:pointer">Reconnecter</button></form> ${disconnectBtn}</p>
     </div>
     <div class="card">
       <p><b>Règles actives</b></p>
@@ -74,10 +80,9 @@ app.get("/health", async (_req, res) => {
   res.status(dbOk ? 200 : 503).json({
     ok: dbOk,
     service: "assistant-sagesse-de-dieu",
-    wa: getWaStatus(),
+    wa: { status: getWaStatus().status }, // aucune donnée sensible ici
     db: getDbMode(),
     dbOk,
-    keepAlive: getKeepAliveStatus(),
     uptimeSeconds: Math.round((Date.now() - STARTED_AT) / 1000),
     memoryMb: Math.round(mem.rss / 1048576),
     ts: new Date().toISOString(),
@@ -98,8 +103,9 @@ app.get(["/qr", "/connect", "/connexion"], async (req, res) => {
     <body><h2>Connexion WhatsApp du Centre</h2>
     <div class="card"><p>Statut: <b class="${status.status === 'open' ? 'ok' : 'warn'}">${status.status}</b></p>
     <p class="${status.status === 'open' ? 'ok' : ''}">${status.status === 'open' ? '✅ WhatsApp connecté. L\'assistant IA est actif.' : '⏳ QR pas encore prêt. La page se rafraîchit automatiquement (10s)...'}</p>
-    <p style="color:#666;font-size:14px">Dernière déconnexion: ${status.lastDisconnectReason ?? '-'}</p>
-    <p><a href="/qr${secret}">Rafraîchir</a> · <a href="/${secret}">Accueil</a> · <a href="/reconnect${secret}">Reconnecter</a></p>
+    <p style="color:#666;font-size:14px">Dernière déconnexion: ${esc(status.lastDisconnectReason ?? "-")}</p>
+    <p><a href="/qr${secret}">Rafraîchir</a> · <a href="/${secret}">Accueil</a></p>
+    <form method="POST" action="/reconnect?secret=${secretVal}"><p><button>Reconnecter</button></p></form>
     <form method="POST" action="/logout?secret=${secretVal}" onsubmit="return confirm('Déconnecter le WhatsApp du Centre ?')"><button style="background:#b22222;color:#fff;border:0;padding:10px 14px;border-radius:8px;font-size:15px;cursor:pointer">Déconnecter le WhatsApp</button></form></div>
     <div class="card"><h3>Option code de jumelage (si QR difficile)</h3>
       <form method="POST" action="/pairing-code?secret=${secretVal}">
@@ -129,30 +135,30 @@ app.post("/pairing-code", express.urlencoded({ extended: false }), async (req, r
   try {
     const code = await requestPairingCode(req.body.phone || "");
     const secret = req.query.secret ? `?secret=${encodeURIComponent(req.query.secret)}` : "";
-    res.redirect(`/qr${secret}&paired=1`);
+    res.redirect(`/qr${secret}`);
   } catch (e) {
-    res.status(500).send(`Erreur: ${String(e?.message || e)} <a href="javascript:history.back()">Retour</a>`);
+    res.status(500).send(`Erreur: ${esc(e?.message || e)} <a href="javascript:history.back()">Retour</a>`);
   }
 });
 
-app.all(["/logout", "/disconnect"], async (req, res) => {
+app.post(["/logout", "/disconnect"], async (req, res) => {
   if (!checkSecret(req, res)) return;
   try {
     const wa = await logoutWhatsApp();
     const secret = req.query.secret ? `?secret=${encodeURIComponent(req.query.secret)}` : "";
-    if (req.method === "GET") return res.redirect(`/qr${secret}`);
+    if (req.accepts("html")) return res.redirect(303, `/qr${secret}`);
     res.json({ ok: true, disconnected: true, wa });
   } catch (e) {
     res.status(500).json({ ok: false, error: e?.message || String(e) });
   }
 });
 
-app.all("/reconnect", async (req, res) => {
+app.post("/reconnect", async (req, res) => {
   if (!checkSecret(req, res)) return;
   try {
     const wa = await reconnectWhatsApp();
     const secret = req.query.secret ? `?secret=${encodeURIComponent(req.query.secret)}` : "";
-    if (req.method === "GET") return res.redirect(`/qr${secret}`);
+    if (req.accepts("html")) return res.redirect(303, `/qr${secret}`);
     res.json({ ok: true, reconnecting: true, wa });
   } catch (e) {
     res.status(500).json({ ok: false, error: e?.message || String(e) });
@@ -161,13 +167,14 @@ app.all("/reconnect", async (req, res) => {
 
 app.all("/tick", async (req, res) => {
   const secret = process.env.TICK_SECRET || process.env.ADMIN_SECRET;
-  if (secret) {
+  if (!secret) return res.status(503).json({ ok: false, error: "TICK_SECRET manquant" });
+  {
     const provided = req.query.secret || req.headers["x-tick-secret"] || req.headers["x-admin-secret"];
     if (provided !== secret) return res.status(403).json({ ok: false, error: "forbidden" });
   }
   try {
     const result = await processDueReplies({ limit: 20 });
-    res.json({ ok: true, ...result, delayMs: REPLY_DELAY_MS, wa: getWaStatus(), ts: new Date().toISOString() });
+    res.json({ ok: true, ...result, delayMs: REPLY_DELAY_MS, wa: getWaStatus().status, ts: new Date().toISOString() });
   } catch (err) {
     console.error("tick error", err?.message || err);
     res.status(500).json({ ok: false, error: "tick_failed" });
@@ -193,6 +200,7 @@ app.use((err, _req, res, _next) => {
 async function main() {
   try { await initDb(); } catch (e) { console.error("DB init error:", e?.message || e); }
   setSendTextImplementation(sendWaText);
+  setReadyCheck(isWaReady);
   httpServer = app.listen(PORT, "0.0.0.0", () => {
     console.log(`assistant-sagesse-de-dieu listening on ${PORT}`);
     console.log(`reply delay: ${REPLY_DELAY_MS}ms`);

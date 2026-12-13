@@ -20,7 +20,6 @@ let starting = false;
 let reconnectAttempts = 0;
 let reconnectTimer = null;
 let connectedSince = null;
-let suppressReconnect = false;
 
 function nextReconnectDelay() {
   const base = Math.min(30000, 1000 * 2 ** Math.min(reconnectAttempts, 5));
@@ -52,17 +51,25 @@ export async function getQrDataUrl() {
 }
 
 function jidToNumber(jid = "") {
-  const raw = String(jid).split("@")[0].split(":")[0];
-  return normalizeWaId(raw);
+  return normalizeWaId(String(jid).split("@")[0].split(":")[0]);
 }
 
-function isGroupJid(jid = "") {
-  return String(jid).endsWith("@g.us");
+// Uniquement les discussions privées (pas de groupes, statuts, chaînes)
+function isPrivateJid(jid = "") {
+  return /@(s\.whatsapp\.net|lid)$/.test(String(jid));
 }
 
-function isStatusJid(jid = "") {
-  return String(jid) === "status@broadcast";
+function cleanJid(jid = "") {
+  const [user, server] = String(jid).split("@");
+  return server ? `${user.split(":")[0]}@${server}` : "";
 }
+
+function unwrap(m) {
+  return m?.ephemeralMessage?.message || m?.viewOnceMessage?.message || m?.viewOnceMessageV2?.message ||
+    m?.documentWithCaptionMessage?.message || m;
+}
+
+const IGNORED_TYPES = ["protocolMessage", "reactionMessage", "senderKeyDistributionMessage", "messageContextInfo"];
 
 function extractTextFromMessage(message = {}) {
   const m = message;
@@ -96,9 +103,13 @@ function rememberSelfSent(id) {
   if (t.unref) t.unref();
 }
 
+export function isWaReady() {
+  return !!sock && connectionStatus === "open";
+}
+
 export async function sendWaText(toWaId, text) {
   if (!sock) throw new Error("WhatsApp non connecté");
-  const jid = `${normalizeWaId(toWaId)}@s.whatsapp.net`;
+  const jid = String(toWaId).includes("@") ? String(toWaId) : `${normalizeWaId(toWaId)}@s.whatsapp.net`;
   const result = await sock.sendMessage(jid, { text });
   rememberSelfSent(result?.key?.id);
   return result;
@@ -109,10 +120,12 @@ async function handleCallEvents(calls = []) {
     const status = String(call.status || "").toLowerCase();
     const isMissed = ["timeout", "reject", "missed"].includes(status);
     if (!isMissed) continue;
-    const from = jidToNumber(call.from || call.chatId || "");
-    if (!from) continue;
+    const jid = cleanJid(call.from || call.chatId || "");
+    if (!isPrivateJid(jid) || call.isGroup) continue;
+    const from = jidToNumber(jid);
     await handleInboundMessage({
       from,
+      jid,
       name: "",
       text: "[Appel WhatsApp manqué]",
       waMessageId: call.id ? `call:${call.id}` : null,
@@ -134,13 +147,13 @@ export async function requestPairingCode(phoneNumber) {
 }
 
 export async function startWhatsApp() {
-  if (starting) return sock;
+  if (starting || (sock && connectionStatus !== "closed")) return sock;
   starting = true;
   try {
     const { state, saveCreds } = await usePostgresAuthState();
     const { version } = await fetchLatestBaileysVersion().catch(() => ({ version: undefined }));
 
-    sock = makeWASocket({
+    const s = makeWASocket({
       version,
       logger,
       printQRInTerminal: false,
@@ -153,10 +166,13 @@ export async function startWhatsApp() {
       syncFullHistory: false,
       browser: ["SagesseDeDieu", "Chrome", "1.0.0"],
     });
+    sock = s;
+    connectionStatus = "connecting";
 
-    sock.ev.on("creds.update", saveCreds);
+    s.ev.on("creds.update", () => (s === sock ? saveCreds() : null));
 
-    sock.ev.on("connection.update", async (update) => {
+    s.ev.on("connection.update", async (update) => {
+      if (s !== sock) return; // ancienne session : on ignore
       const { connection, lastDisconnect, qr } = update;
       if (qr) {
         currentQr = qr;
@@ -183,11 +199,7 @@ export async function startWhatsApp() {
         currentQr = null;
         currentPairingCode = null;
         connectedSince = null;
-        starting = false;
-        if (suppressReconnect) {
-          suppressReconnect = false;
-          return;
-        }
+        sock = null;
         if (loggedOut) {
           reconnectAttempts = 0;
           try { await clearAuthState(); } catch {}
@@ -199,50 +211,51 @@ export async function startWhatsApp() {
         if (reconnectTimer) clearTimeout(reconnectTimer);
         reconnectTimer = setTimeout(() => {
           reconnectTimer = null;
-          startWhatsApp().catch((e) => { starting = false; console.error("WA reconnect failed", e?.message || e); });
+          startWhatsApp().catch((e) => console.error("WA reconnect failed", e?.message || e));
         }, delay);
       }
     });
 
-    sock.ev.on("messages.upsert", async ({ messages }) => {
+    s.ev.on("messages.upsert", async ({ messages }) => {
       if (!messages) return;
       for (const msg of messages) {
         try {
           if (!msg?.message) continue;
-          if (isStatusJid(msg.key?.remoteJid || "")) continue;
-          const remoteJid = msg.key?.remoteJid || "";
-          if (isGroupJid(remoteJid)) continue;
+          const remoteJid = cleanJid(msg.key?.remoteJid || "");
+          if (!isPrivateJid(remoteJid)) continue;
+
+          // Vieux messages resynchronisés : ignorés
+          const ts = msg.messageTimestamp?.toNumber?.() ?? Number(msg.messageTimestamp || 0);
+          if (ts && Date.now() / 1000 - ts > 3600) continue;
+
+          const content = unwrap(msg.message);
+          const messageType = Object.keys(content).find((key) => !IGNORED_TYPES.includes(key));
+          if (!messageType) continue;
 
           const fromMe = !!msg.key?.fromMe;
-          const remoteNumber = jidToNumber(msg.key?.remoteJidAlt || remoteJid);
-          const participantNumber = jidToNumber(msg.key?.participant || "");
-          const number = fromMe ? remoteNumber : (participantNumber || remoteNumber);
-          if (!number) continue;
-          const text = extractTextFromMessage(msg.message);
+          const pn = msg.key?.senderPn || msg.key?.remoteJidAlt || "";
+          const number = jidToNumber((!fromMe && pn) || remoteJid);
+          const text = extractTextFromMessage(content);
           const waMessageId = msg.key?.id || null;
-          const name = msg.pushName || "";
 
           if (fromMe) {
-            // Ignore les messages que le bot vient d'envoyer lui-même (déjà
-            // enregistrés comme réponses de l'assistant). Seuls les messages
-            // réellement écrits par le propriétaire comptent comme "directeur".
-            if (waMessageId && selfSentIds.has(waMessageId)) {
-              selfSentIds.delete(waMessageId);
-              continue;
-            }
+            // Les envois du bot ne comptent pas comme "directeur"
+            if (waMessageId && selfSentIds.has(waMessageId)) continue;
             await handleDirectorOutboundMessage({
               to: number,
+              jid: remoteJid,
               text: text || "[Message du directeur]",
               waMessageId,
-              messageType: Object.keys(msg.message || {})[0] || "text",
+              messageType,
             });
           } else {
             await handleInboundMessage({
               from: number,
-              name,
+              jid: remoteJid,
+              name: msg.pushName || "",
               text,
               waMessageId,
-              messageType: Object.keys(msg.message || {})[0] || "text",
+              messageType,
               isMissedCall: false,
             });
           }
@@ -252,14 +265,13 @@ export async function startWhatsApp() {
       }
     });
 
-    sock.ev.on("call", async (calls) => {
+    s.ev.on("call", async (calls) => {
       try { await handleCallEvents(calls || []); } catch (e) { console.error("call handling error", e?.message || e); }
     });
 
     return sock;
   } finally {
-    // keep starting true while connected/connecting; reset on close handler
-    if (connectionStatus === "closed") starting = false;
+    starting = false;
   }
 }
 
@@ -268,19 +280,19 @@ export async function logoutWhatsApp() {
     clearTimeout(reconnectTimer);
     reconnectTimer = null;
   }
-  suppressReconnect = true;
   starting = false;
   connectionStatus = "logging_out";
+  const old = sock;
+  sock = null; // les événements de cette session seront ignorés
   console.log("[WhatsApp] Déconnexion demandée (logout + effacement de la session)...");
   try {
-    if (sock) await sock.logout();
+    if (old) await old.logout();
   } catch (e) {
     console.warn("[WhatsApp] logout error", e?.message || e);
   }
   try {
-    if (sock) sock.end(undefined);
+    old?.end(undefined);
   } catch {}
-  sock = null;
   currentQr = null;
   currentPairingCode = null;
   connectedSince = null;
@@ -319,8 +331,7 @@ export async function shutdownWhatsApp() {
   starting = false;
   connectionStatus = "closed";
   connectedSince = null;
-  if (sock) {
-    try { sock.end(undefined); } catch {}
-    sock = null;
-  }
+  const old = sock;
+  sock = null;
+  try { old?.end(undefined); } catch {}
 }

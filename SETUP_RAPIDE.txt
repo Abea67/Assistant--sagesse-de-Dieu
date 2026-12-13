@@ -18,20 +18,20 @@ SETUP RAPIDE (à faire une seule fois)
 - Environment Variables:
   DATABASE_URL = (colle Neon)
   GROQ_API_KEY = (colle Groq)
-  ADMIN_SECRET = SagesseDieu2026Secret!
-  TICK_SECRET  = SagesseDieu2026Secret!
+  ADMIN_SECRET = VOTRE_SECRET
+  TICK_SECRET  = VOTRE_SECRET
   DIRECTOR_NUMBERS = 225XXXXXXXXXX  (ton numéro directeur, sans +)
   REPLY_DELAY_MS = 60000
 - Clique Deploy
 
 4) CONNECTER WHATSAPP (le seul lien à ouvrir après déploiement)
-- Ouvre: https://TON-SERVICE.onrender.com/qr?secret=SagesseDieu2026Secret!
+- Ouvre: https://TON-SERVICE.onrender.com/qr?secret=VOTRE_SECRET
 - Sur le téléphone du Centre: WhatsApp > Appareils connectés > Connecter un appareil > scanner le QR
 - Quand c'est "open", l'IA est active automatiquement.
 
 5) CRON GRATUIT (obligatoire pour le délai 60s sur Render free)
 - Ouvre: https://cron-job.org
 - Crée un cron chaque 1 minute
-- URL: https://TON-SERVICE.onrender.com/tick?secret=SagesseDieu2026Secret!
+- URL: https://TON-SERVICE.onrender.com/tick?secret=VOTRE_SECRET
 
 C'est tout.
