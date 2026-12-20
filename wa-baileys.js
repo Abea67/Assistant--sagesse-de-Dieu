@@ -178,6 +178,11 @@ export async function startWhatsApp() {
       },
       generateHighQualityLinkPreview: false,
       markOnlineOnConnect: false,
+      // Groupes, statuts, diffusions et chaînes : ignorés dès la réception (aucun décryptage, aucune analyse)
+      shouldIgnoreJid: (jid) => {
+        const j = String(jid || "");
+        return j.endsWith("@g.us") || j.endsWith("@broadcast") || j.endsWith("@newsletter");
+      },
       syncFullHistory: false,
       browser: ["SagesseDeDieu", "Chrome", "1.0.0"],
     });
