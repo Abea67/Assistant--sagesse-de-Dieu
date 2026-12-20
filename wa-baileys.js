@@ -184,7 +184,10 @@ export async function startWhatsApp() {
     sock = s;
     connectionStatus = "connecting";
 
-    s.ev.on("creds.update", () => (s === sock ? saveCreds() : null));
+    s.ev.on("creds.update", () => {
+      if (s !== sock) return;
+      saveCreds().catch((e) => console.error("saveCreds error", e?.message || e));
+    });
 
     s.ev.on("connection.update", async (update) => {
       if (s !== sock) return; // ancienne session : on ignore
@@ -248,10 +251,15 @@ export async function startWhatsApp() {
           if (!messageType) continue;
 
           const fromMe = !!msg.key?.fromMe;
-          const pn = msg.key?.senderPn || msg.key?.remoteJidAlt || "";
-          const number = jidToNumber((!fromMe && pn) || remoteJid);
+          // Numéro réel : on préfère le vrai numéro (@s.whatsapp.net) à l'identifiant @lid
+          const pnRaw = fromMe
+            ? (msg.key?.remoteJidAlt || "")
+            : (msg.key?.senderPn || msg.key?.remoteJidAlt || "");
+          const pn = /@s\.whatsapp\.net$/.test(String(pnRaw)) ? pnRaw : "";
+          const number = jidToNumber(pn || remoteJid);
           const text = extractTextFromMessage(content);
           const waMessageId = msg.key?.id || null;
+          console.log(`[msg] ${fromMe ? "sortant" : "reçu"} de ${number} type=${messageType}`);
 
           if (fromMe) {
             // Les envois du bot ne comptent pas comme "directeur"
