@@ -471,7 +471,8 @@ export async function handleInboundMessage({ from, jid = null, name, text, waMes
 
     // Appel manqué : un seul message par jour, même après 30 appels
     if (isMissedCall) {
-      if (used > 0) return;
+      // Pas de « j'ai vu votre appel » si l'IA a déjà écrit, ou si le directeur a déjà échangé avec cette personne aujourd'hui
+      if (used > 0 || (await directorRepliedToday(client, waId))) return;
       await clearPendingReply(client, waId);
       await setPendingReply(client, waId, "missed_call", new Date().toISOString());
       wakeIn = 0;
