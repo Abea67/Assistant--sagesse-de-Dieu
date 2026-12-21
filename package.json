@@ -1,7 +1,7 @@
 {
   "name": "assistant-sagesse-de-dieu",
   "version": "3.1.0",
-  "description": "Assistant WhatsApp IA pour le Centre Guérison La Sagesse de Dieu (Render, sans Meta Cloud API)",
+  "description": "Assistant WhatsApp IA (WhatsApp Cloud API de Meta) pour le Centre Guérison La Sagesse de Dieu",
   "main": "index.js",
   "type": "module",
   "scripts": {
@@ -13,11 +13,8 @@
     "node": ">=22.13"
   },
   "dependencies": {
-    "@whiskeysockets/baileys": "6.7.22",
     "express": "^4.21.2",
     "pg": "^8.13.1",
-    "pino": "^9.6.0",
-    "qrcode": "^1.5.4",
     "sharp": "^0.33.5"
   }
 }

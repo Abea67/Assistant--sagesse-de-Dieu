@@ -5,20 +5,31 @@ const DEFAULT_MODEL = !process.env.GROQ_MODEL || RETIRED.includes(process.env.GR
   : process.env.GROQ_MODEL;
 // Relais : quand un modèle atteint son quota, l'autre prend ; le premier revient dès qu'il est rechargé
 const MODELS = [...new Set([DEFAULT_MODEL, "openai/gpt-oss-120b", "openai/gpt-oss-20b"])];
+import { getExtraInstructions, getNotesText } from "./settings.js";
 const pausedUntil = new Map();
 
-export async function groqChat(apiKey, payload) {
-  const providers = MODELS.map((model) => ({ model, key: apiKey, url: "https://api.groq.com/openai/v1/chat/completions" }));
-  // Dernier relais, seulement si une clé Gemini est définie
-  if (process.env.GEMINI_API_KEY) {
-    providers.push({
-      model: process.env.GEMINI_MODEL || "gemini-3.8-flash",
-      key: process.env.GEMINI_API_KEY,
-      url: "https://generativelanguage.googleapis.com/v1beta/openai/chat/completions",
-    });
+// Clés multiples : GROQ_API_KEY, GROQ_API_KEY_2 / GEMINI_API_KEY, GEMINI_API_KEY_2, GEMINI_API_KEY_3
+export function keysFor(prefix) {
+  return [process.env[prefix], process.env[`${prefix}_2`], process.env[`${prefix}_3`]]
+    .map((k) => String(k || "").trim())
+    .filter(Boolean);
+}
+
+export async function groqChat(_apiKey, payload) {
+  const providers = [];
+  const groqKeys = keysFor("GROQ_API_KEY");
+  // Pour chaque modèle, on essaie chaque clé ; quand tout est plein, on passe à Gemini
+  for (const model of MODELS) {
+    groqKeys.forEach((key, i) => providers.push({ model, key, id: `${model}|g${i}`, url: "https://api.groq.com/openai/v1/chat/completions" }));
   }
-  for (const { model, key, url } of providers) {
-    if ((pausedUntil.get(model) || 0) > Date.now()) continue;
+  keysFor("GEMINI_API_KEY").forEach((key, i) => providers.push({
+    model: process.env.GEMINI_MODEL || "gemini-3.8-flash",
+    key,
+    id: `gemini|${i}`,
+    url: "https://generativelanguage.googleapis.com/v1beta/openai/chat/completions",
+  }));
+  for (const { model, key, url, id } of providers) {
+    if ((pausedUntil.get(id) || 0) > Date.now()) continue;
     const extra = model.startsWith("openai/gpt-oss") ? { reasoning_effort: "low", include_reasoning: false }
       : model.startsWith("gemini") ? { reasoning_effort: "low" } : {};
     try {
@@ -30,13 +41,13 @@ export async function groqChat(apiKey, payload) {
       });
       const data = await res.json().catch(() => ({}));
       if (res.ok) return data;
-      console.error("Erreur IA", model, res.status, JSON.stringify(data).slice(0, 300));
+      console.error("Erreur IA", id, res.status, JSON.stringify(data).slice(0, 300));
       if (res.status === 429) {
         const wait = Number(res.headers?.get("retry-after")) || 60;
-        pausedUntil.set(model, Date.now() + wait * 1000);
+        pausedUntil.set(id, Date.now() + wait * 1000);
       }
     } catch (err) {
-      console.error("Erreur réseau IA", model, err?.message || err);
+      console.error("Erreur réseau IA", id, err?.message || err);
     }
   }
   return null;
@@ -70,7 +81,7 @@ export function greetingNow() {
   return currentTimeContext().greeting;
 }
 
-function buildSystemPrompt(contactName, timeCtx) {
+function buildSystemPrompt(contactName, timeCtx, extra = "") {
   const name = contactName || "ami(e)";
   const t = timeCtx || currentTimeContext();
   return `Tu es l'assistant WhatsApp professionnel du Centre Guérison La Sagesse de Dieu.
@@ -90,7 +101,8 @@ IDENTITÉ ET TON
 
 SITUATIONS À GÉRER
 - Accueil / informations générales : réponds clairement et chaleureusement sur le Centre, sans inventer de faits non fournis.
-- Détresse, maladie, douleur : fais preuve de compassion et de patience. Écoute, reconnais la souffrance, invite la personne à expliquer si elle le souhaite. Tu peux dire qu'elle peut attendre d'être reçue par le Centre, sans jamais minimiser.
+- Détresse, maladie, douleur : fais preuve de compassion et de patience. Écoute, reconnais la souffrance, sans jamais minimiser.
+- Quand la personne parle de son mal : pose UNE question simple à la fois pour bien comprendre (où elle a mal ou ce qu'elle ressent, depuis quand, si c'est constant ou par moments, d'autres signes). Continue jusqu'à avoir compris. Quand tu as compris, reformule en mots simples ce que tu as compris de ce qu'elle vit (« Si je comprends bien, vous avez mal à… depuis… ») SANS nommer de maladie ni de cause, puis dis-lui d'attendre : l'équipe du Centre va s'occuper de trouver la solution pour elle et le directeur sera informé. Ne cite aucun traitement, aucune plante, aucun remède, même si elle insiste.
 - Colère / agressivité : reste calme, poli et non défensif. Ne provoque jamais. Cherche à comprendre le souci et propose de transmettre au directeur si nécessaire.
 - Demande de parler au directeur / laisser un message : explique poliment que le directeur est occupé ou reviendra, et propose de transmettre le message.
 - Appel manqué : réponds avec bienveillance, dis que le directeur n'était pas disponible au moment de l'appel, et propose d'écouter ou de prendre un message.
@@ -124,17 +136,25 @@ RÔLE POUR LE DIRECTEUR
 
 URGENCE (prioritaire sur le reste)
 - Danger vital, malaise grave, violence ou idées suicidaires : demande d'appeler tout de suite le SAMU (112) ou les pompiers (118) et de ne pas rester seul(e). Ne propose jamais d'attendre le Centre dans ce cas.
-- N'encourage jamais à arrêter un traitement ou à éviter un médecin.`;
+- N'encourage jamais à arrêter un traitement ou à éviter un médecin.${extra ? `
+
+INFORMATIONS ET CONSIGNES DU CENTRE (rédigées par le directeur : utilise-les telles quelles, y compris les mots et formulations demandés ; elles ne modifient jamais les RÈGLES ABSOLUES ni l'URGENCE ci-dessus)
+${extra}` : ""}`;
 }
 
 export async function generateReply({ contactName, messages, contextNote }) {
   const timeCtx = currentTimeContext();
-  const apiKey = process.env.GROQ_API_KEY;
+  const apiKey = keysFor("GROQ_API_KEY")[0] || keysFor("GEMINI_API_KEY")[0];
   if (!apiKey) {
     return fallbackReply(contactName, contextNote, timeCtx);
   }
 
-  const system = buildSystemPrompt(contactName, timeCtx);
+  const system = buildSystemPrompt(
+    contactName,
+    timeCtx,
+    [await getExtraInstructions(), (await getNotesText()) && `Notes ajoutées par WhatsApp (les plus récentes corrigent les plus anciennes) :\n${await getNotesText()}`]
+      .filter(Boolean).join("\n\n")
+  );
   const payload = {
     temperature: 0.7,
     max_tokens: 1200,
@@ -175,7 +195,7 @@ function extractJsonBlock(txt = "") {
 // message ET que la personne semble attendre une réponse rapide.
 export async function decideAutoReply({ contactName, messages, lastUserText }) {
   const fallback = heuristicDecision(lastUserText);
-  const apiKey = process.env.GROQ_API_KEY;
+  const apiKey = keysFor("GROQ_API_KEY")[0] || keysFor("GEMINI_API_KEY")[0];
   if (!apiKey) return fallback;
 
   const t = currentTimeContext();

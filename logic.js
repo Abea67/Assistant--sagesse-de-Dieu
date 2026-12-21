@@ -1,9 +1,27 @@
 import { query, withClient } from "./db.js";
+import { getKV, setKV, delKV } from "./settings.js";
 import { generateReply, decideAutoReply, greetingNow } from "./ai.js";
 
-const REPLY_DELAY_MS = Math.max(5000, Number(process.env.REPLY_DELAY_MS || 60000));
+const REPLY_DELAY_MS = Math.max(5000, Number(process.env.REPLY_DELAY_MS || 120000));
 const INACTIVITY_RESUME_MS = Math.max(60000, Number(process.env.DIRECTOR_INACTIVITY_RESUME_MS || 30 * 60 * 1000));
 const TIMEZONE = process.env.TIMEZONE || process.env.TZ_NAME || "Africa/Porto-Novo";
+
+// Heures de travail de l'assistant (heure locale du Centre) : ACTIVE_HOURS="7-24" (de 7h à minuit)
+const [ACTIVE_START, ACTIVE_END] = (process.env.ACTIVE_HOURS || "7-24")
+  .split("-").map((n) => Number(n.trim()));
+
+function isActiveNow() {
+  if (!Number.isFinite(ACTIVE_START) || !Number.isFinite(ACTIVE_END)) return true;
+  let hour;
+  try {
+    hour = Number(new Intl.DateTimeFormat("en-GB", { timeZone: TIMEZONE, hour: "2-digit", hourCycle: "h23" }).format(new Date()));
+  } catch {
+    return true;
+  }
+  return ACTIVE_START <= ACTIVE_END
+    ? hour >= ACTIVE_START && hour < ACTIVE_END
+    : hour >= ACTIVE_START || hour < ACTIVE_END;
+}
 
 function localDateKey(d) {
   try {
@@ -13,6 +31,122 @@ function localDateKey(d) {
   } catch {
     return d.toISOString().slice(0, 10);
   }
+}
+
+
+// ---------- Commandes « / » (silence jusqu'à demain 7h) et « \\ » (reprise) ----------
+export function todayKey() {
+  return localDateKey(new Date());
+}
+
+export function activeStartHour() {
+  return Number.isFinite(ACTIVE_START) ? ACTIVE_START : 7;
+}
+
+// Prochain moment où l'heure locale du Centre est « ACTIVE_START h 00 »
+export function nextActiveStartDate() {
+  const h = activeStartHour();
+  const fmt = new Intl.DateTimeFormat("en-GB", { timeZone: TIMEZONE, hour: "2-digit", minute: "2-digit", hourCycle: "h23" });
+  const base = Date.now() - (Date.now() % 60000);
+  for (let i = 1; i <= 26 * 60; i++) {
+    const t = base + i * 60000;
+    const [hh, mm] = fmt.format(new Date(t)).split(":").map(Number);
+    if (hh === h && mm === 0) return new Date(t);
+  }
+  return new Date(Date.now() + 12 * 3600 * 1000);
+}
+
+async function isSilenced(waId) {
+  for (const key of [`silenced:${waId}`, "silenced:ALL"]) {
+    const until = await getKV(key).catch(() => null);
+    if (until && new Date(until).getTime() > Date.now()) return true;
+  }
+  return false;
+}
+
+export async function silenceConversation(waId) {
+  const until = nextActiveStartDate();
+  await setKV(`silenced:${waId}`, until.toISOString());
+  await withClient(async (client) => { await clearPendingReply(client, waId); });
+  return until;
+}
+
+export async function resumeConversation(waId) {
+  await delKV(`silenced:${waId}`);
+  await withClient(async (client) => {
+    await client.query(`UPDATE conversations SET status='open', updated_at=NOW() WHERE wa_id=$1`, [waId]);
+  });
+}
+
+export async function silenceAll() {
+  const until = nextActiveStartDate();
+  await setKV("silenced:ALL", until.toISOString());
+  await query(`DELETE FROM pending_replies WHERE reason <> 'emergency'`);
+  return until;
+}
+
+export async function resumeAll() {
+  await delKV("silenced:ALL");
+}
+
+// ---------- Numéros ou noms à qui l'IA ne répond plus (géré par « Ai: bloquer ... ») ----------
+async function readBlocks() {
+  try { return JSON.parse((await getKV("blocked_list")) || "[]"); } catch { return []; }
+}
+
+const sameNumber = (a, b) => a && b && (a === b || (a.length >= 8 && b.length >= 8 && a.slice(-8) === b.slice(-8)));
+
+export async function isBlocked(waId, name = "") {
+  const list = await readBlocks();
+  const lname = String(name || "").trim().toLowerCase();
+  return list.some((b) => (b.number && sameNumber(waId, b.number)) || (b.name && lname && lname.includes(b.name.toLowerCase())));
+}
+
+export async function listBlocks() {
+  return readBlocks();
+}
+
+export async function addBlock(target) {
+  const raw = String(target || "").trim();
+  const list = await readBlocks();
+  const isNumber = /^[\d\s+()-]+$/.test(raw) && normalizeWaId(raw).length >= 8;
+  if (isNumber) {
+    const number = normalizeWaId(raw);
+    if (!list.some((b) => sameNumber(number, b.number))) list.push({ number, label: raw });
+    await setKV("blocked_list", JSON.stringify(list));
+    await withClient(async (client) => { await clearPendingReply(client, number); });
+    return `🚫 Je ne réponds plus au +${number}.`;
+  }
+  const found = await query(`SELECT wa_id, name FROM contacts WHERE lower(name) LIKE $1 LIMIT 6`, [`%${raw.toLowerCase()}%`]);
+  const rows = found.rows || [];
+  if (rows.length === 1) {
+    const number = rows[0].wa_id;
+    if (!list.some((b) => sameNumber(number, b.number))) list.push({ number, label: rows[0].name || raw });
+    await setKV("blocked_list", JSON.stringify(list));
+    await withClient(async (client) => { await clearPendingReply(client, number); });
+    return `🚫 Je ne réponds plus à ${rows[0].name} (+${number}).`;
+  }
+  if (rows.length > 1) {
+    return `Plusieurs contacts s'appellent comme ça :\n${rows.map((r) => `- ${r.name} : +${r.wa_id}`).join("\n")}\nEnvoyez : Ai: bloquer + le numéro choisi.`;
+  }
+  list.push({ name: raw });
+  await setKV("blocked_list", JSON.stringify(list));
+  return `🚫 Je ne répondrai plus à quiconque s'appelle « ${raw} » sur WhatsApp. Aucun contact de ce nom n'a encore écrit ; pour être précis, utilisez le numéro.`;
+}
+
+export async function removeBlock(target) {
+  const raw = String(target || "").trim();
+  const list = await readBlocks();
+  const num = normalizeWaId(raw);
+  const keep = list.filter((b) => {
+    if (b.number && num.length >= 8 && sameNumber(num, b.number)) return false;
+    const label = String(b.name || b.label || "").toLowerCase();
+    if (label && raw && label.includes(raw.toLowerCase())) return false;
+    return true;
+  });
+  if (keep.length === list.length) return null;
+  await setKV("blocked_list", JSON.stringify(keep));
+  return list.length - keep.length;
 }
 
 function sameLocalDay(a, b) {
@@ -323,6 +457,13 @@ export async function handleInboundMessage({ from, jid = null, name, text, waMes
       return;
     }
 
+    // Silence demandé avec « / » : l'IA lit mais ne répond pas (sauf urgence vitale)
+    if ((await isSilenced(waId)) || (await isBlocked(waId, name))) {
+      await clearPendingReply(client, waId);
+      console.log("[silence] commande / active", waId);
+      return;
+    }
+
     const prev = await getLastMessageBeforeCurrent(client, waId, waMessageId);
     const isBurst = prev?.role === "user";
 
@@ -398,8 +539,10 @@ const inFlight = new Set();
 
 export async function processDueReplies({ limit = 10 } = {}) {
   if (!isReady()) return { checked: 0, sent: 0 };
+  // Hors des heures de travail : seules les urgences reçoivent une réponse ; le reste attend 7h
+  const onlyEmergency = isActiveNow() ? "" : "AND reason = 'emergency'";
   const due = await query(
-    `SELECT wa_id FROM pending_replies WHERE due_at <= $1 ORDER BY due_at ASC LIMIT $2`,
+    `SELECT wa_id FROM pending_replies WHERE due_at <= $1 ${onlyEmergency} ORDER BY due_at ASC LIMIT $2`,
     [new Date().toISOString(), limit]
   );
 
@@ -459,7 +602,7 @@ async function answer(client, waId, pending) {
   const newest = newestUser.rows[0];
   if (!newest) return false;
   // Trop ancien (panne prolongée) : on ne répond pas des heures plus tard
-  if (pending.reason !== "emergency" && Date.now() - new Date(newest.created_at).getTime() > 6 * 3600 * 1000) return false;
+  if (pending.reason !== "emergency" && Date.now() - new Date(newest.created_at).getTime() > 10 * 3600 * 1000) return false;
 
   const emergency = pending.reason === "emergency";
 

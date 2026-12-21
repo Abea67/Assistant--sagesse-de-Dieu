@@ -11,14 +11,12 @@ import {
 import {
   startWhatsApp,
   getWaStatus,
-  getQrDataUrl,
   sendWaText,
   isWaReady,
-  requestPairingCode,
   shutdownWhatsApp,
-  logoutWhatsApp,
-  reconnectWhatsApp
-} from "./wa-baileys.js";
+  webhookRouter
+} from "./wa-cloud.js";
+import { getNotes, getExtraInstructions, setExtraInstructions, INSTRUCTIONS_MAX_LEN } from "./settings.js";
 import {
   startKeepAlive,
   stopKeepAlive,
@@ -26,7 +24,11 @@ import {
 } from "./keepalive.js";
 
 const app = express();
-app.use(express.json({ limit: "1mb" }));
+app.use(express.json({
+  limit: "2mb",
+  verify: (req, _res, buf) => { req.rawBody = buf; }
+}));
+app.use(webhookRouter);
 
 const PORT = Number(process.env.PORT || 10000);
 const ADMIN_SECRET = process.env.ADMIN_SECRET || process.env.TICK_SECRET || "";
@@ -76,20 +78,8 @@ app.get("/", (req, res) => {
   const secretVal = encodeURIComponent(req.query.secret || "");
 
   const meLine = s.me
-    ? `<p>Compte connecté: <b>${esc(s.me.id || s.me.name)}</b></p>`
+    ? `<p>ID du numéro WhatsApp: <b>${esc(s.me.id)}</b></p>`
     : "";
-
-  const disconnectBtn =
-    s.status === "open" || s.hasQr
-      ? `<form method="POST" action="/logout?secret=${secretVal}"
-          style="display:inline"
-          onsubmit="return confirm('Déconnecter le WhatsApp du Centre ?')">
-          <button class="btn"
-          style="background:#b22222;border:0;cursor:pointer">
-          Déconnecter le WhatsApp
-          </button>
-        </form>`
-      : "";
 
   res.type("html").send(`<!doctype html>
 <html>
@@ -135,7 +125,7 @@ code{
 <h2>Assistant WhatsApp IA — Centre Guérison La Sagesse de Dieu</h2>
 
 <div class="card">
-<p>Statut WhatsApp:
+<p>Statut WhatsApp (Meta):
 <span class="${s.status === "open" ? "ok" : "warn"}">
 ${esc(s.status)}
 </span></p>
@@ -156,35 +146,27 @@ ${meLine}
 
 <p>
 ${s.status === "open"
-    ? "✅ Connecté. L'assistant répond automatiquement."
-    : "📱 Connecte le WhatsApp du Centre en scannant le QR code."}
+    ? "✅ WhatsApp Cloud API configurée. L'assistant répond automatiquement."
+    : "⚠️ Cloud API non configurée : ajoutez WHATSAPP_TOKEN et WHATSAPP_PHONE_NUMBER_ID sur Render."}
 </p>
 
-<p>
-<a class="btn" href="/qr${secret}">
-Ouvrir la page de connexion QR
-</a>
-</p>
+<p>Dernier message reçu de Meta:
+<b>${esc(s.lastWebhookAt || "aucun pour l'instant")}</b></p>
+
+${s.lastSendError ? `<p class="warn">Dernière erreur d'envoi: ${esc(s.lastSendError.message)}</p>` : ""}
 
 <p>
-<form method="POST" action="/reconnect?secret=${secretVal}"
-style="display:inline">
-<button class="btn" style="border:0;cursor:pointer">
-Reconnecter
-</button>
-</form>
-${disconnectBtn}
+<a class="btn" href="/instructions${secret}">Modifier les instructions de l'IA</a>
 </p>
 </div>
 
 <div class="card">
 <p><b>Règles actives</b></p>
 <ul>
-<li>1 message reçu → réponse après 60s (si le directeur n'a pas répondu aujourd'hui)</li>
+<li>1 message reçu → réponse après ${Math.round(REPLY_DELAY_MS / 60000)} min si personne n'a répondu</li>
 <li>2 messages d'affilée → réponse immédiate</li>
 <li>Directeur a déjà répondu aujourd'hui → l'IA lit et ne répond que si elle comprend ET que la personne attend une réponse immédiate ; sinon elle reste silencieuse, sauf au 2e message de suite</li>
 <li>Salutations adaptées à l'heure (matin / après-midi / soir)</li>
-<li>Appel manqué → réponse immédiate</li>
 <li>Réponses naturelles et professionnelles (sans conseil médical/traitement/guérison)</li>
 </ul>
 </div>
@@ -219,293 +201,6 @@ app.get("/health", async (_req, res) => {
     memoryMb: Math.round(mem.rss / 1048576),
     ts: new Date().toISOString()
   });
-});
-
-// =====================================================
-// PAGE QR WHATSAPP
-// =====================================================
-
-app.get(["/qr", "/connect", "/connexion"], async (req, res) => {
-  if (!checkSecret(req, res)) return;
-
-  const status = getWaStatus();
-  const dataUrl = await getQrDataUrl();
-
-  const secret = req.query.secret
-    ? `?secret=${encodeURIComponent(req.query.secret)}`
-    : "";
-
-  const secretVal = encodeURIComponent(req.query.secret || "");
-
-  // QR PAS ENCORE DISPONIBLE
-  if (!dataUrl) {
-    return res.status(200).send(`<!doctype html>
-<html>
-<head>
-<meta charset="utf-8">
-<meta name="viewport" content="width=device-width,initial-scale=1">
-<meta http-equiv="refresh" content="10">
-<title>Guérison la sagesse de Dieu</title>
-<style>
-*{box-sizing:border-box}
-body{
-  font-family:Arial,sans-serif;
-  margin:0;
-  padding:24px 16px;
-  text-align:center;
-  background:#fff;
-  color:#111
-}
-h1{
-  font-size:clamp(28px,7vw,42px);
-  font-weight:900;
-  line-height:1.2;
-  margin:15px auto 25px
-}
-.wait{
-  padding:30px 15px;
-  border:2px dashed #aaa;
-  border-radius:14px;
-  margin:20px auto;
-  max-width:360px;
-  font-size:18px;
-  font-weight:bold
-}
-h2{
-  font-size:clamp(30px,8vw,44px);
-  font-weight:900;
-  margin:30px auto 20px
-}
-.note{
-  font-size:15px;
-  color:#555;
-  line-height:1.5
-}
-.links{
-  margin:25px auto;
-  padding:14px;
-  border:1px solid #ddd;
-  border-radius:12px
-}
-a{
-  color:#075fc5;
-  font-weight:bold;
-  text-decoration:none;
-  font-size:16px
-}
-</style>
-</head>
-<body>
-
-<h1>Guérison la sagesse de Dieu</h1>
-
-<div class="wait">
-⏳ QR pas encore prêt.<br>
-La page se rafraîchit automatiquement.
-</div>
-
-<p class="note">
-Statut : <b>${esc(status.status)}</b>
-</p>
-
-<p class="note">
-${status.status === "open"
-    ? "✅ WhatsApp connecté. L'assistant IA est actif."
-    : "Attends la génération du QR code pour connecter le WhatsApp du Centre."}
-</p>
-
-<h2>Phytothérapie</h2>
-
-<div class="links">
-<a href="/qr${secret}">Rafraîchir</a>
-&nbsp; · &nbsp;
-<a href="/${secret}">Accueil</a>
-</div>
-
-</body>
-</html>`);
-  }
-
-  // QR DISPONIBLE
-  res.status(200).send(`<!doctype html>
-<html>
-<head>
-<meta charset="utf-8">
-<meta name="viewport" content="width=device-width,initial-scale=1">
-<meta http-equiv="refresh" content="20">
-<title>Guérison la sagesse de Dieu</title>
-
-<style>
-*{box-sizing:border-box}
-
-body{
-  font-family:Arial,sans-serif;
-  margin:0;
-  padding:24px 16px;
-  text-align:center;
-  background:#fff;
-  color:#111
-}
-
-h1{
-  font-size:clamp(28px,7vw,42px);
-  font-weight:900;
-  line-height:1.2;
-  margin:15px auto 25px
-}
-
-img{
-  display:block;
-  width:min(88vw,360px);
-  height:auto;
-  margin:0 auto;
-  padding:12px;
-  background:white;
-  border:2px solid #222;
-  border-radius:14px
-}
-
-.status{
-  font-size:20px;
-  font-weight:bold;
-  margin:20px 0
-}
-
-.note{
-  font-size:15px;
-  color:#555;
-  line-height:1.5
-}
-
-h2{
-  font-size:clamp(30px,8vw,44px);
-  font-weight:900;
-  margin:30px auto 20px
-}
-
-.links{
-  margin:25px auto;
-  padding:14px;
-  border:1px solid #ddd;
-  border-radius:12px
-}
-
-a{
-  color:#075fc5;
-  font-weight:bold;
-  text-decoration:none;
-  font-size:16px
-}
-</style>
-</head>
-
-<body>
-
-<h1>Guérison la sagesse de Dieu</h1>
-
-<img src="${dataUrl}" alt="QR WhatsApp du Centre">
-
-<div class="status">
-Statut : ${esc(status.status)}
-</div>
-
-<p class="note">
-Sur le téléphone du Centre :
-<br>
-<b>WhatsApp → Appareils connectés → Connecter un appareil</b>
-</p>
-
-<p class="note">
-La page se rafraîchit automatiquement.
-Après le scan, l'assistant s'active automatiquement.
-</p>
-
-<h2>Phytothérapie</h2>
-
-<div class="links">
-<a href="/qr${secret}">Rafraîchir</a>
-&nbsp; · &nbsp;
-<a href="/${secret}">Accueil</a>
-</div>
-
-</body>
-</html>`);
-});
-
-// =====================================================
-// CODE DE JUMELAGE
-// =====================================================
-
-app.post("/pairing-code", express.urlencoded({ extended: false }), async (req, res) => {
-  if (!checkSecret(req, res)) return;
-
-  try {
-    await requestPairingCode(req.body.phone || "");
-
-    const secret = req.query.secret
-      ? `?secret=${encodeURIComponent(req.query.secret)}`
-      : "";
-
-    res.redirect(`/qr${secret}`);
-  } catch (e) {
-    res.status(500).send(
-      `Erreur: ${esc(e?.message || e)} <a href="javascript:history.back()">Retour</a>`
-    );
-  }
-});
-
-// =====================================================
-// DECONNEXION
-// =====================================================
-
-app.post(["/logout", "/disconnect"], async (req, res) => {
-  if (!checkSecret(req, res)) return;
-
-  try {
-    const wa = await logoutWhatsApp();
-
-    const secret = req.query.secret
-      ? `?secret=${encodeURIComponent(req.query.secret)}`
-      : "";
-
-    if (req.accepts("html")) {
-      return res.redirect(303, `/qr${secret}`);
-    }
-
-    res.json({ ok: true, disconnected: true, wa });
-  } catch (e) {
-    res.status(500).json({
-      ok: false,
-      error: e?.message || String(e)
-    });
-  }
-});
-
-// =====================================================
-// RECONNEXION
-// =====================================================
-
-app.post("/reconnect", async (req, res) => {
-  if (!checkSecret(req, res)) return;
-
-  try {
-    const wa = await reconnectWhatsApp();
-
-    const secret = req.query.secret
-      ? `?secret=${encodeURIComponent(req.query.secret)}`
-      : "";
-
-    if (req.accepts("html")) {
-      return res.redirect(303, `/qr${secret}`);
-    }
-
-    res.json({ ok: true, reconnecting: true, wa });
-  } catch (e) {
-    res.status(500).json({
-      ok: false,
-      error: e?.message || String(e)
-    });
-  }
 });
 
 // =====================================================
@@ -551,6 +246,50 @@ app.all("/tick", async (req, res) => {
       ok: false,
       error: "tick_failed"
     });
+  }
+});
+
+// =====================================================
+// PAGE « INSTRUCTIONS » : boîte pour modifier les mots / infos de l'IA
+// =====================================================
+
+function instructionsPage(text, secret, msg = "", notes = []) {
+  return `<!doctype html>
+<html><head><meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>Instructions de l'assistant</title>
+<style>
+body{font-family:sans-serif;padding:16px;max-width:720px;margin:auto;line-height:1.5}
+textarea{width:100%;min-height:340px;padding:12px;font-size:16px;border:1px solid #bbb;border-radius:10px;box-sizing:border-box}
+button{background:#1f6feb;color:#fff;border:0;padding:12px 18px;border-radius:8px;font-size:16px;margin-top:10px}
+.ok{background:#e6f6ea;color:#0a7a2f;padding:10px;border-radius:8px}
+small{color:#555}
+</style></head><body>
+<h2>Instructions de l'assistant</h2>
+${msg ? `<p class="ok">${esc(msg)}</p>` : ""}
+<p>Écrivez ici ce que l'IA doit savoir ou dire : mots à utiliser ou à éviter, horaires, adresse, façon de saluer, etc. C'est pris en compte dès la prochaine réponse, sans redéployer.</p>
+<form method="POST" action="/instructions?secret=${encodeURIComponent(secret)}">
+<textarea name="text" maxlength="${INSTRUCTIONS_MAX_LEN}" placeholder="Exemples :&#10;- Dis toujours « Paix du Seigneur » pour saluer.&#10;- Ne dis plus « le Centre », dis « notre maison de prière ».&#10;- Le Centre reçoit du lundi au vendredi, de 9h à 17h.">${esc(text)}</textarea>
+<br><button type="submit">Enregistrer</button>
+</form>
+${notes.length ? `<h3>Mises à jour reçues par WhatsApp</h3><ol>${notes.map((n) => `<li>${esc(n.text)}</li>`).join("")}</ol>` : ""}
+<p><small>Les règles de sécurité (pas de conseil médical, urgences) restent toujours actives.</small></p>
+<p><a href="/?secret=${encodeURIComponent(secret)}">← Accueil</a></p>
+</body></html>`;
+}
+
+app.get("/instructions", async (req, res) => {
+  if (!checkSecret(req, res)) return;
+  res.type("html").send(instructionsPage(await getExtraInstructions(), String(req.query.secret || ""), "", await getNotes()));
+});
+
+app.post("/instructions", express.urlencoded({ extended: false, limit: "100kb" }), async (req, res) => {
+  if (!checkSecret(req, res)) return;
+  try {
+    const saved = await setExtraInstructions(req.body?.text);
+    res.type("html").send(instructionsPage(saved, String(req.query.secret || ""), "✅ Enregistré. L'IA utilisera ces instructions dès maintenant.", await getNotes()));
+  } catch (e) {
+    res.status(500).send("Erreur d'enregistrement : " + esc(e?.message || e));
   }
 });
 

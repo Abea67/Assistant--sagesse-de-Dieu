@@ -1,37 +1,20 @@
-SETUP RAPIDE (à faire une seule fois)
+SETUP — VERSION META (WhatsApp Cloud API, plus de QR code)
 
-1) GROQ (clé IA gratuite)
-- Ouvre: https://console.groq.com/keys
-- Crée une clé
-- Copie la clé (GROQ_API_KEY)
+1) CE QUI RESTE IDENTIQUE
+- Groq (GROQ_API_KEY), Neon (DATABASE_URL), Render, cron-job.org (/tick chaque minute)
 
-2) NEON (base gratuite)
-- Ouvre: https://console.neon.tech/
-- Crée un projet
-- Copie "Connection string" (DATABASE_URL)
+2) META (developers.facebook.com > votre app > cas d'utilisation WhatsApp > Configuration de l'API)
+- Copiez "Identifiant du numéro de téléphone"  -> WHATSAPP_PHONE_NUMBER_ID
+- Paramètres de l'app > Général > Clé secrète  -> META_APP_SECRET
+- Jeton permanent (voir README, étape 3)        -> WHATSAPP_TOKEN
+- Inventez un mot secret long                   -> WHATSAPP_VERIFY_TOKEN
 
-3) RENDER (hébergement gratuit)
-- Ouvre: https://dashboard.render.com/
-- New + > Web Service > connecte ton GitHub repo de ce projet
-- Build command: npm install
-- Start command: npm start
-- Environment Variables:
-  DATABASE_URL = (colle Neon)
-  GROQ_API_KEY = (colle Groq)
-  ADMIN_SECRET = VOTRE_SECRET
-  TICK_SECRET  = VOTRE_SECRET
-  DIRECTOR_NUMBERS = 225XXXXXXXXXX  (ton numéro directeur, sans +)
-  REPLY_DELAY_MS = 60000
-- Clique Deploy
+3) RENDER > Environment : ajoutez les 4 variables ci-dessus, plus
+   DATABASE_URL, GROQ_API_KEY, ADMIN_SECRET, TICK_SECRET, DIRECTOR_NUMBERS
 
-4) CONNECTER WHATSAPP (le seul lien à ouvrir après déploiement)
-- Ouvre: https://TON-SERVICE.onrender.com/qr?secret=VOTRE_SECRET
-- Sur le téléphone du Centre: WhatsApp > Appareils connectés > Connecter un appareil > scanner le QR
-- Quand c'est "open", l'IA est active automatiquement.
+4) WEBHOOK (Meta > WhatsApp > Configuration > Webhook > Modifier)
+- URL de rappel : https://TON-SERVICE.onrender.com/webhook
+- Jeton de vérification : la valeur de WHATSAPP_VERIFY_TOKEN
+- Cliquez Vérifier et enregistrer, puis abonnez-vous au champ "messages"
 
-5) CRON GRATUIT (obligatoire pour le délai 60s sur Render free)
-- Ouvre: https://cron-job.org
-- Crée un cron chaque 1 minute
-- URL: https://TON-SERVICE.onrender.com/tick?secret=VOTRE_SECRET
-
-C'est tout.
+5) TEST : envoyez un message au numéro WhatsApp de l'app. L'IA répond après 60 s.

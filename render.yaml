@@ -21,8 +21,26 @@ services:
       - key: TICK_SECRET
         sync: false
       - key: REPLY_DELAY_MS
-        value: "60000"
+        value: "120000"
+      - key: ACTIVE_HOURS
+        value: "7-24"
+      - key: UPDATE_NUMBERS
+        value: "64288441"
+      - key: WHATSAPP_TOKEN
+        sync: false
+      - key: WHATSAPP_PHONE_NUMBER_ID
+        sync: false
+      - key: WHATSAPP_VERIFY_TOKEN
+        sync: false
+      - key: META_APP_SECRET
+        sync: false
+      - key: GROQ_API_KEY_2
+        sync: false
       - key: GEMINI_API_KEY
+        sync: false
+      - key: GEMINI_API_KEY_2
+        sync: false
+      - key: GEMINI_API_KEY_3
         sync: false
       - key: GROQ_MODEL
         value: openai/gpt-oss-20b
