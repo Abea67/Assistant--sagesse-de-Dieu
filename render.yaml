@@ -21,7 +21,7 @@ services:
       - key: TICK_SECRET
         sync: false
       - key: REPLY_DELAY_MS
-        value: "120000"
+        value: "300000"
       - key: ACTIVE_HOURS
         value: "7-24"
       - key: UPDATE_NUMBERS

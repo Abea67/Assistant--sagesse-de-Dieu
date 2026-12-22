@@ -2,7 +2,7 @@ import { query, withClient } from "./db.js";
 import { getKV, setKV, delKV } from "./settings.js";
 import { generateReply, decideAutoReply, greetingNow } from "./ai.js";
 
-const REPLY_DELAY_MS = Math.max(5000, Number(process.env.REPLY_DELAY_MS || 120000));
+const REPLY_DELAY_MS = Math.max(5000, Number(process.env.REPLY_DELAY_MS || 300000));
 const INACTIVITY_RESUME_MS = Math.max(60000, Number(process.env.DIRECTOR_INACTIVITY_RESUME_MS || 30 * 60 * 1000));
 const TIMEZONE = process.env.TIMEZONE || process.env.TZ_NAME || "Africa/Porto-Novo";
 
@@ -83,6 +83,16 @@ export async function silenceAll() {
   await setKV("silenced:ALL", until.toISOString());
   await query(`DELETE FROM pending_replies WHERE reason <> 'emergency'`);
   return until;
+}
+
+export async function setPresence(mode) {
+  if (mode === "present" || mode === "absent") await setKV("presence", mode);
+  else await delKV("presence");
+  if (mode === "present") await query(`DELETE FROM pending_replies WHERE reason <> 'emergency'`);
+}
+
+export async function getPresence() {
+  return (await getKV("presence").catch(() => null)) || "normal";
 }
 
 export async function resumeAll() {
@@ -330,7 +340,7 @@ async function repliesToday(client, waId) {
 function introMessage(name, missedCall) {
   const who = name ? ` ${name}` : "";
   const call = missedCall ? " J'ai vu votre appel." : "";
-  return `${greetingNow()}${who}, je suis l'assistant automatique du directeur de Guérison la Sagesse de Dieu.${call} Le directeur est en consultation. Vous pouvez laisser vos messages pour lui, il les prendra en charge dès son retour. Si vous avez des questions, je serai ravi d'y répondre (vous avez droit à ${maxReplies()} réponses par jour). Je suis à votre écoute : que désirez-vous ?`;
+  return `${greetingNow()}${who}, je suis l'assistant automatique du directeur de Guérison la Sagesse de Dieu.${call} Le directeur est en consultation. Vous pouvez laisser vos messages pour lui, il les prendra en charge dès son retour. Si vous avez des questions, je serai ravi d'y répondre (vous avez droit à ${maxReplies()} réponses par jour). Je suis à votre écoute : que désirez-vous ?\n\nSi vous ne souhaitez plus de réponses automatiques aujourd'hui, écrivez / (je me tais jusqu'à demain). Pour me réactiver, écrivez \\`;
 }
 
 const maxReplies = () => Number(process.env.MAX_REPLIES_PER_DAY) || 20;
@@ -458,7 +468,8 @@ export async function handleInboundMessage({ from, jid = null, name, text, waMes
     }
 
     // Silence demandé avec « / » : l'IA lit mais ne répond pas (sauf urgence vitale)
-    if ((await isSilenced(waId)) || (await isBlocked(waId, name))) {
+    const presence = await getKV("presence").catch(() => null); // "present" | "absent" | null
+    if (presence === "present" || (await isSilenced(waId)) || (await isBlocked(waId, name))) {
       await clearPendingReply(client, waId);
       console.log("[silence] commande / active", waId);
       return;
@@ -513,8 +524,14 @@ export async function handleInboundMessage({ from, jid = null, name, text, waMes
       await setPendingReply(client, waId, "burst", new Date().toISOString());
       wakeIn = 0;
     } else {
-      const due = new Date(Date.now() + REPLY_DELAY_MS).toISOString();
-      await setPendingReply(client, waId, "single_message", due);
+      if (presence === "absent") {
+        // Directeur absent : réponse immédiate à tout le monde
+        await setPendingReply(client, waId, "single_message", new Date().toISOString());
+        wakeIn = 0;
+      } else {
+        const due = new Date(Date.now() + REPLY_DELAY_MS).toISOString();
+        await setPendingReply(client, waId, "single_message", due);
+      }
     }
   });
 

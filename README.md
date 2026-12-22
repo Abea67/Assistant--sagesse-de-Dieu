@@ -41,7 +41,7 @@ Sans `Ai:`, le message n'est pas une mise à jour. Photo de produit : mettez `Ai
 Un nom est cherché parmi les contacts déjà connus ; s'il y en a plusieurs, l'assistant donne leurs numéros pour choisir.
 
 ## Règles de réponse
-- 1 message : attente de 2 min (`REPLY_DELAY_MS=120000`), puis réponse si personne n'a répondu. 2 messages d'affilée : réponse immédiate.
+- 1 message : attente de 5 min (`REPLY_DELAY_MS=300000`), puis réponse si personne n'a répondu. 2 messages d'affilée : réponse immédiate.
 - Les groupes sont ignorés. Heures de travail : `ACTIVE_HOURS=7-24`.
 - Maladie : l'IA pose des questions, reformule ce qu'elle a compris, puis dit d'attendre l'équipe. Aucun diagnostic nommé, aucun traitement.
 
@@ -50,3 +50,12 @@ Un nom est cherché parmi les contacts déjà connus ; s'il y en a plusieurs, l'
 2. Webhook : abonner aussi le champ **calls**.
 3. L'assistant ne décroche jamais : quand l'appel se termine, il envoie tout de suite le message « J'ai vu votre appel… » (une fois par jour et par personne).
 Si Meta masque le numéro de l'appelant (identifiant d'utilisateur), aucune réponse n'est possible pour cet appel.
+
+## Modes du directeur (depuis le numéro de mise à jour)
+- `Ai: absent` : l'IA répond tout de suite à tout le monde.
+- `Ai: présent` : l'IA ne répond à personne (urgences vitales exceptées).
+- `Ai: normal` : attente de 5 min pour un message seul, réponse immédiate si la personne écrit deux fois de suite.
+Le mode reste actif jusqu'à ce que vous le changiez ; il s'affiche sur la page d'accueil.
+
+## Pour les clients
+Le premier message de la journée explique : `/` = l'IA se tait jusqu'à demain, `\` = elle reprend. Ces deux commandes ne reçoivent aucune réponse.

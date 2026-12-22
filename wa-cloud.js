@@ -18,6 +18,7 @@ import {
   addBlock,
   removeBlock,
   listBlocks,
+  setPresence,
 } from "./logic.js";
 
 const GRAPH = `https://graph.facebook.com/${process.env.GRAPH_VERSION || "v21.0"}`;
@@ -155,6 +156,15 @@ async function handleUpdateMessage(number, text) {
   let answer;
   if (!body) {
     answer = "Écrivez votre mise à jour après « Ai: ». Exemple : Ai: Le savon au karité coûte 2000 FCFA.";
+  } else if (/^(absent|je suis absent)$/i.test(body)) {
+    await setPresence("absent");
+    answer = "🏃 Mode ABSENT : je réponds tout de suite à tout le monde. Pour arrêter : Ai: présent (je me tais) ou Ai: normal (attente de 5 min).";
+  } else if (/^(pr[ée]sent|je suis pr[ée]sent)$/i.test(body)) {
+    await setPresence("present");
+    answer = "🔕 Mode PRÉSENT : je ne réponds plus à personne (urgences vitales exceptées). Pour me réactiver : Ai: absent ou Ai: normal.";
+  } else if (/^normal$/i.test(body)) {
+    await setPresence("normal");
+    answer = "✅ Mode NORMAL : j'attends 5 min avant de répondre à un message seul, et je réponds tout de suite si la personne écrit deux fois de suite.";
   } else if (/^(liste\s+(blocage|bloqu[ée]s?)|bloqu[ée]s)$/i.test(body)) {
     const bl = await listBlocks();
     answer = bl.length ? "Je ne réponds pas à :\n" + bl.map((b) => `- ${b.label || b.name || ""}${b.number ? ` (+${b.number})` : ""}`).join("\n") : "Aucun numéro bloqué.";
@@ -217,15 +227,10 @@ async function handleMessage(msg, profileName) {
   }
   if (isUpdateNumber(number) && (await handleUpdateMessage(number, text))) return;
 
-  // « / » ou « \\ » envoyé par un client : agit seulement sur sa propre conversation
+  // « / » ou « \\ » envoyé par un client : agit seulement sur sa conversation, sans aucune réponse
   if (!isStaff && (cmd === "/" || cmd === "\\")) {
-    if (cmd === "/") {
-      await silenceConversation(number);
-      await sendWaText(number, `D'accord, je ne vous écris plus jusqu'à demain ${activeStartHour()}h. Pour que je reprenne aujourd'hui, envoyez \\`);
-    } else {
-      await resumeConversation(number);
-      await sendWaText(number, "D'accord, je reprends la conversation. Je vous écoute.");
-    }
+    if (cmd === "/") await silenceConversation(number);
+    else await resumeConversation(number);
     return;
   }
 

@@ -16,6 +16,7 @@ import {
   shutdownWhatsApp,
   webhookRouter
 } from "./wa-cloud.js";
+import { getPresence } from "./logic.js";
 import { getNotes, getExtraInstructions, setExtraInstructions, INSTRUCTIONS_MAX_LEN } from "./settings.js";
 import {
   startKeepAlive,
@@ -66,7 +67,7 @@ const esc = (v) =>
 // ACCUEIL
 // =====================================================
 
-app.get("/", (req, res) => {
+app.get("/", async (req, res) => {
   if (!checkSecret(req, res)) return;
 
   const s = getWaStatus();
@@ -149,6 +150,8 @@ ${s.status === "open"
     ? "✅ WhatsApp Cloud API configurée. L'assistant répond automatiquement."
     : "⚠️ Cloud API non configurée : ajoutez WHATSAPP_TOKEN et WHATSAPP_PHONE_NUMBER_ID sur Render."}
 </p>
+
+<p>Mode: <b>${esc({ normal: "NORMAL (attente 5 min)", absent: "ABSENT (réponse immédiate)", present: "PRÉSENT (l'IA se tait)" }[await getPresence()] || "NORMAL")}</b></p>
 
 <p>Dernier message reçu de Meta:
 <b>${esc(s.lastWebhookAt || "aucun pour l'instant")}</b></p>
